@@ -2,6 +2,7 @@ package app.xuan.doubaoslide;
 
 import android.view.View;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
@@ -108,6 +109,17 @@ final class SlideHook {
     private static volatile Method nativeTouch;
 
     /**
+     * 钩子目标是否带第 6 个参数（延迟追踪 id）。
+     *
+     * <p>豆包 1.5.3 及更早：{@code nativeTouch(long,int,int,int,long)}；1.5.6 起在末尾
+     * 多一个 {@code long}，由引擎的 Java 层在每次按下时用 {@code SecureRandom} 生成，
+     * 同一手势的所有事件共用，只用于把事件串成一条延迟轨迹。补发时照抄原事件带的值。
+     *
+     * <p>装配时定一次：钩子挂上之后目标方法不会换，逐次反射问参数个数没有意义。
+     */
+    private static volatile boolean traceIdArg;
+
+    /**
      * 判定状态机。
      *
      * <p>判据全在 {@link GestureGate} 里：纯 Java、不碰反射、有单元测试。这里只负责
@@ -151,7 +163,7 @@ final class SlideHook {
         if (target == null) {
             // 最可能的原因：豆包升级改了 nativeTouch 的签名。日志里要点名，
             // 否则用户只会看到"手势没反应"，猜不到是版本问题。
-            Log.w("找不到 nativeTouch(long,int,int,int,long)，模块未挂载"
+            Log.w("找不到 nativeTouch 的 5 参或 6 参签名，模块未挂载"
                     + "——豆包输入法可能已升级，钩子目标变了");
             return false;
         }
@@ -159,6 +171,7 @@ final class SlideHook {
         try {
             target.setAccessible(true);
             nativeTouch = target;
+            traceIdArg = HookSignature.hasTraceId(target.getParameterTypes());
             XposedBridge.hookMethod(target, TOUCH_HOOK);
             HOOKED = true;
         } catch (Throwable t) {
@@ -182,17 +195,41 @@ final class SlideHook {
             if (!"nativeTouch".equals(method.getName())) {
                 continue;
             }
-            Class<?>[] p = method.getParameterTypes();
-            if (p.length == 5
-                    && p[0] == long.class
-                    && p[1] == int.class
-                    && p[2] == int.class
-                    && p[3] == int.class
-                    && p[4] == long.class) {
+            if (HookSignature.isNativeTouch(method.getParameterTypes())) {
                 return method;
             }
         }
         return null;
+    }
+
+    /**
+     * 调一次 {@code nativeTouch}，按钩子目标的实际参数个数决定要不要补第 6 个。
+     *
+     * <p>补发的原则是"照抄原事件"：追踪 id 用该事件自己带的那个，没有原事件可用
+     * （例如归还的 DOWN）就沿用手势按下时的值。编造一个新 id 会让引擎的延迟轨迹
+     * 里出现对不上的段。
+     */
+    private static void invokeTouch(Method method, View view, long handle,
+                                    int x, int y, int action, long time, long trace)
+            throws IllegalAccessException, InvocationTargetException {
+        if (traceIdArg) {
+            method.invoke(view, handle, x, y, action, time, trace);
+        } else {
+            method.invoke(view, handle, x, y, action, time);
+        }
+    }
+
+    /**
+     * 读事件里第 6 个参数（延迟追踪 id）。5 参版本返回 0。
+     *
+     * <p>0 是安全的缺省：引擎自己在非 {@code soft_view} 窗口也传 0，native 侧必须容得下。
+     */
+    private static long traceIdOf(XC_MethodHook.MethodHookParam param) {
+        if (param.args == null || param.args.length < 6) {
+            return 0L;
+        }
+        Object value = param.args[5];
+        return value instanceof Number ? ((Number) value).longValue() : 0L;
     }
 
     /**
@@ -295,7 +332,7 @@ final class SlideHook {
         }
         // LEAVE 不进补发缓冲：它不是手指的位移，补发回去只会让引擎把它当成一次抖动。
         if (action != ACTION_LEAVE) {
-            GESTURE.recordMove(x, y, action, time);
+            GESTURE.recordMove(x, y, action, time, traceIdOf(param));
             if (Log.DEBUG) {
                 Log.i("扣住 MOVE action=" + action + " " + x + "," + y);
                 if (action == ACTION_POINTER_DOWN) {
@@ -339,7 +376,7 @@ final class SlideHook {
             return;                         // 未映射的键，引擎全看
         }
 
-        GESTURE.begin(view, handle, x, y, time, letter, action);
+        GESTURE.begin(view, handle, x, y, time, letter, action, traceIdOf(param));
         scheduleHandBack(view);
         if (Log.DEBUG) {
             Log.i("扣住 DOWN " + x + "," + y + " 字母=" + letter + " (" + w + "x" + h + ")");
@@ -421,6 +458,7 @@ final class SlideHook {
         final int x0 = GESTURE.x0;
         final int y0 = GESTURE.y0;
         final long downTime = GESTURE.downTime;
+        final long trace = GESTURE.traceId;
         final int generation = GESTURE.generation;
         Runnable task = new Runnable() {
             @Override
@@ -431,7 +469,7 @@ final class SlideHook {
                 if (GATE.onHandback() != Verdict.HANDBACK) {
                     return;                 // 已经在往下滑、或者多指：不归还
                 }
-                handBack(view, handle, x0, y0, downTime);
+                handBack(view, handle, x0, y0, downTime, trace);
             }
         };
         GESTURE.handBack = task;
@@ -456,7 +494,8 @@ final class SlideHook {
      *
      * <p>带原始时间戳：引擎据此认为这一下已经按了很久，不必再等一个完整的计时周期。
      */
-    private static void handBack(View view, long handle, int x0, int y0, long downTime) {
+    private static void handBack(View view, long handle, int x0, int y0,
+                                 long downTime, long trace) {
         Method method = nativeTouch;
         if (method == null || view == null) {
             // 反射目标与调用目标都先判空：这条红线不是形式主义，输入法崩一次的代价太高。
@@ -464,7 +503,7 @@ final class SlideHook {
         }
         REPLAYING.set(Boolean.TRUE);
         try {
-            method.invoke(view, handle, x0, y0, ACTION_DOWN, downTime);
+            invokeTouch(method, view, handle, x0, y0, ACTION_DOWN, downTime, trace);
             if (Log.DEBUG) {
                 Log.i("长按归还：" + GESTURE.letter + " 引擎开始长按计时");
             }
@@ -494,7 +533,7 @@ final class SlideHook {
         View view = (View) param.thisObject;
         REPLAYING.set(Boolean.TRUE);
         try {
-            method.invoke(view, g.handle, x, y, ACTION_CANCEL, time);
+            invokeTouch(method, view, g.handle, x, y, ACTION_CANCEL, time, g.traceId);
             if (Log.DEBUG) {
                 Log.i("撤回预编辑：" + g.letter + "（CANCEL）");
             }
@@ -526,16 +565,18 @@ final class SlideHook {
         // 这个名字是"引擎是否已经有 DOWN"，不是"我们是否发出过 DOWN"——异常分支靠它
         // 决定该不该直接提交字母，读反就会把字母提交两次。
         boolean engineHasDown = !sendDown;
+        long upTrace = traceIdOf(param);
         REPLAYING.set(Boolean.TRUE);
         try {
             if (sendDown) {
-                method.invoke(view, g.handle, g.x0, g.y0, ACTION_DOWN, g.downTime);
+                invokeTouch(method, view, g.handle, g.x0, g.y0, ACTION_DOWN, g.downTime, g.traceId);
                 engineHasDown = true;
             }
             for (int i = 0; i < g.moveCount; i++) {
-                method.invoke(view, g.handle, g.moveX[i], g.moveY[i], g.moveAction[i], g.moveTime[i]);
+                invokeTouch(method, view, g.handle, g.moveX[i], g.moveY[i],
+                        g.moveAction[i], g.moveTime[i], g.moveTrace[i]);
             }
-            method.invoke(view, g.handle, x, y, ACTION_UP, time);
+            invokeTouch(method, view, g.handle, x, y, ACTION_UP, time, upTrace);
             if (Log.DEBUG) {
                 Log.i("补发手势：" + g.letter + " moves=" + g.moveCount + " dy=" + (y - g.y0)
                         + (sendDown ? "" : " 后半段"));
@@ -573,6 +614,14 @@ final class SlideHook {
         char letter;
         String action;
 
+        /**
+         * 按下事件的延迟追踪 id（1.5.6 起有，更早版本恒为 0）。
+         *
+         * <p>补发 DOWN 时照抄它。归还的 DOWN 没有对应原事件可抄，沿用手势按下时的值——
+         * 同一手势内所有事件共用同一个 id，这是引擎侧 Java 代码的约定。
+         */
+        long traceId;
+
         View view;
         Runnable handBack;
         /**
@@ -586,9 +635,11 @@ final class SlideHook {
         final int[] moveY = new int[MAX_MOVES];
         final int[] moveAction = new int[MAX_MOVES];
         final long[] moveTime = new long[MAX_MOVES];
+        /** 每条 MOVE 自己的追踪 id，补发时原样带回。 */
+        final long[] moveTrace = new long[MAX_MOVES];
 
         void begin(View view, long handle, int x, int y, long time,
-                   char letter, String action) {
+                   char letter, String action, long traceId) {
             this.view = view;
             this.generation++;
             this.handBack = null;
@@ -598,10 +649,11 @@ final class SlideHook {
             this.y0 = y;
             this.letter = letter;
             this.action = action;
+            this.traceId = traceId;
             this.moveCount = 0;
         }
 
-        void recordMove(int x, int y, int action, long time) {
+        void recordMove(int x, int y, int action, long time, long traceId) {
             if (moveCount >= MAX_MOVES) {
                 // 显式降级：丢掉的是补发轨迹的尾巴，引擎可能因此看不出方向。
                 Log.once("moves-overflow",
@@ -612,6 +664,7 @@ final class SlideHook {
             moveY[moveCount] = y;
             moveAction[moveCount] = action;
             moveTime[moveCount] = time;
+            moveTrace[moveCount] = traceId;
             moveCount++;
         }
 
@@ -628,6 +681,7 @@ final class SlideHook {
             generation++;
             letter = 0;
             action = null;
+            traceId = 0L;
             moveCount = 0;
             handBack = null;
             view = null;

@@ -156,6 +156,7 @@ performContextMenuAction(copy, 16908321) = true
 app/src/main/java/app/xuan/doubaoslide/
   XposedEntry.java    入口，按包名注入，跨 ClassLoader 去重
   SlideHook.java      反射调用 nativeTouch、扣事件、整段补发
+  HookSignature.java  钩子签名契约：认 5 参与 6 参两种，JVM 可测
   GestureGate.java    纯判定状态机（FIRE / DEAD / REPLAY …），JVM 可测
   Geometry.java       26 键几何模型，JVM 可测
   Actions.java        动作层：InputConnection + 剪贴板兜底
@@ -172,7 +173,8 @@ app/src/main/java/app/xuan/doubaoslide/
 
 逐项数字、证据等级、被放弃的方案与已知限制见 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
-`GestureGate`（五段判定）与 `Geometry`（键位换算与阈值比例）有 JVM 单元测试，不需要设备：
+`GestureGate`（五段判定）、`Geometry`（键位换算与阈值比例）与 `HookSignature`（钩子签名）
+有 JVM 单元测试，不需要设备：
 
 ```bash
 ./gradlew :app:testDebugUnitTest

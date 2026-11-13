@@ -42,8 +42,8 @@
 |---|---|
 | 设备 | Xiaomi 23116PN5BC（小米 14 Pro） |
 | 系统 | Android 16 / API 36 |
-| 豆包输入法 | `com.bytedance.android.doubaoime` 1.5.3（versionCode 100503006） |
-| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测 |
+| 豆包输入法 | `com.bytedance.android.doubaoime`。第 1–53 项在 1.5.3（versionCode 100503006）上测；第 54 项在 1.5.6（versionCode 100506010）上测 |
+| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测；第 54 项在 1.1.1（versionCode 5）上测 |
 | LSPosed | 2.2.0-it（模块在管理器里带 “legacy” 标签） |
 | 键盘视图 | 1080×909，视图顶边在屏幕 y=1401 |
 
@@ -104,6 +104,7 @@
 | 51 | 版本护栏（**已被第 52 项取代**） | 心跳行加 `hooked=` 字段：`… pid=20841 hooked=true`。把心跳改成 `hooked=false` 后设置页状态句出现「但手势钩子没挂上——豆包输入法可能已升级，模块抓不到按键了」；把 `VERIFIED_IME_VERSION` 临时改成 9.9.9 后状态句出现「豆包输入法是 1.5.3，模块验收的是 9.9.9——手势可能不工作」，「豆包输入法」行显示「1.5.3（模块验收于 1.5.3，未验证）」。改回常量后恢复「1.5.3（已验收）」，心跳回到 `hooked=true`。手势未受影响：重装后下滑仍 `手势 c -> copy ok=true dy=138`。**当晚撤销**：版本是代理信号，豆包小版本一更新就误报，改为动态健康信号（第 52 项） | 真机 + 设置页截屏 | A |
 | 52 | 动态健康信号 | 撤掉版本比对，改由输入法进程写三样运行时事实：心跳 `hooked=`/`svc=`、`fire.log` 每行 `result=`。真机：下滑一次 → `copy result=ok`，设置页「最近快捷键」显示 `copy → ok, 10-27 21:49`，状态句无报警。把 `fire.log` 改成 `result=nochannel` → 状态句「上一次快捷键没执行成功（copy → nochannel…）——动作通道可能已经不通了」。改成 `result=editor` → **不报警**（编辑器自己拒绝属日常，与版本误报是同一类错误，故排除）。心跳 `svc=false` → 状态句「但动作通道没接上——手势能判出来，快捷键不会执行」 | modules.log + 设置页截屏 | A |
 | 53 | 代码审查 P0–P2 修复 | 按 `doc/03` 逐条扫过全部 10 个类：P0 空 catch 三处补 `Log.once`/`android.util.Log.w`；P1 `Log.fire` 改为单线程后台写（积压 8 条即丢，不再挡 UI 线程）、四处 `try/finally` 改 try-with-resources；P2 `4096` 提成 `Config.LOG_WINDOW`（写侧读侧共用）、心跳/执行日志解析拆到 `Diagnostics`、`versionOf` 不再用 `"读取失败"` 当返回值。验证：单测 43 项绿；真机下滑后 `fire.log` 仍出现新行（异步写生效）；设置页渲染与重构前一致（`copy → ok, 10-27 22:06`） | 构建 + 真机截屏 | A |
+| 54 | 豆包 1.5.6 签名兼容 | 1.5.6（versionCode 100506010）把 `nativeTouch` 从 5 参 `(JIIIJ)V` 改成 6 参 `(JIIIJJ)V`，末尾多一个延迟追踪 id（`SecureRandom.nextLong() & 0x7fff…`，同一手势的所有事件共用，非 `soft_view` 窗口恒传 0）。旧模块 `findNativeTouch` 返回 null、`hooked=false svc=false`，手势静默失效。改成两种签名都认（`HookSignature`），补发时按目标参数个数传值、第 6 个照抄原事件的值。装机后用户手动验证：轻点、长按、下滑快捷键均恢复正常。**自动矩阵（轻点 / 上滑 / 下滑复制 / 长按归还 / 未映射键对照）跑到一半被打断，未跑完** | 升级前后 modules.log 对照：`找不到 nativeTouch…钩子目标变了` / `模块未完整装配：棋盘守卫=true 手势闸门=false` + 用户手动确认 | A（根因与心跳）/ B（功能恢复为人工确认） |
 
 ## 四、未达标与受限项
 
