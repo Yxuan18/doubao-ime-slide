@@ -196,4 +196,4 @@ gh release create vX.Y.Z app/build/outputs/apk/release/app-release.apk \
 | `doc/14-设计规范.md` | 设置页与图标的既有规范：色板、字号、间距、文案 |
 | `doc/15-待办任务.md` | 待办清单：优先级、验收标准、出处 |
 
-`tools/adb-root.sh`：等设备回来再执行一条 root shell 命令（USB 会掉线）。
+`tools/adb-root.sh`：等设备回来再执行一条 root shell 命令（USB 会掉线）。`tools/recon-anchors.sh` 查豆包 APK 的六个兼容锚点（豆包升级后先跑它）；`tools/check-docs.sh` 校验类数、单测数与验收编号。

@@ -28,6 +28,8 @@ Java 17；单测只覆盖纯 JVM 的判定与几何，**手势行为没有自动
 | 装机 | `adb install -r app/build/outputs/apk/release/app-release.apk` |
 | 重启输入法 | `sh tools/adb-root.sh 'am force-stop com.bytedance.android.doubaoime'`，随后 `sh tools/adb-root.sh 'ime set com.bytedance.android.doubaoime/.ImeService'` |
 | 看模块日志 | `sh tools/adb-root.sh 'ls -t /data/adb/lspd/log/modules_*.log \| head -1'` |
+| 查兼容锚点 | `tools/recon-anchors.sh <豆包 apk>` |
+| 查文档计数 | `tools/check-docs.sh` |
 
 装机的四个坑（`su -c` 引号、force-stop 后必须 `ime set`、重装不重载代码、设备掉线）
 见 [`doc/02-调试与验收手册.md`](doc/02-调试与验收手册.md)。
@@ -66,6 +68,7 @@ Java 17；单测只覆盖纯 JVM 的判定与几何，**手势行为没有自动
 手册在 [`.claude/skills/adb-device/SKILL.md`](.claude/skills/adb-device/SKILL.md)；
 整段设备任务派 `.claude/agents/adb-runner` 子代理（只碰设备、不改代码）。**子代理只有
 Claude Code 能派**；Codex / agy 照手册里的命令直接执行，不走子代理。
+豆包升级后先派 `.claude/agents/doubao-recon` 核对六个兼容锚点，再决定改代码还是改方向。
 
 ## 输出风格
 
