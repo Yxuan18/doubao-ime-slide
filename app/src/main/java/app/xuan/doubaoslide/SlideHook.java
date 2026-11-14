@@ -492,7 +492,8 @@ final class SlideHook {
     /**
      * 把这一次按下补发给引擎。
      *
-     * <p>带原始时间戳：引擎据此认为这一下已经按了很久，不必再等一个完整的计时周期。
+     * <p>带原始时间戳。注意这只保证参数与真实事件一致，<b>不代表引擎会用它</b>：1.5.6 的
+     * JNI 桥丢弃第 5 个参数、改用现场 {@code gettimeofday}（`doc/07` §1.3.1）。
      */
     private static void handBack(View view, long handle, int x0, int y0,
                                  long downTime, long trace) {
@@ -547,8 +548,9 @@ final class SlideHook {
     /**
      * 把扣下的整段手势补发给引擎。
      *
-     * <p>顺序、坐标、时间戳都保持用户真实输入的样子：引擎靠相邻 MOVE 算方向，
-     * 只发 DOWN+UP 会让它把上滑看成点击。
+     * <p>顺序与坐标保持用户真实输入的样子：引擎靠相邻 MOVE 算方向，只发 DOWN+UP 会让
+     * 它把上滑看成点击。时间戳照传，但 1.5.6 的 JNI 桥会丢弃它（`doc/07` §1.3.1）——
+     * 救回上滑的是顺序与坐标，不是时间。
      */
     private static void replayGesture(XC_MethodHook.MethodHookParam param,
                                       int x, int y, long time, Gesture g, boolean sendDown) {
