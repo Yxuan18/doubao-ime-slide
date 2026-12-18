@@ -5,8 +5,8 @@ package app.xuan.doubaoslide;
  *
  * <p>单独成一个类，是因为它是模块唯一会<b>静默失效</b>的地方：豆包一改签名，进程照常
  * 注入、键盘照常能用，只是手势没了。把它做成不依赖 Android / Xposed 的纯判定，
- * 就能用 JVM 单测锁住，而不必为了测试把 {@code xposed-api-82.jar} 加进测试依赖
- * （那个 jar 的约束是只能 {@code compileOnly}）。
+ * 就能用 JVM 单测锁住，而不必为了测试把 {@code libxposed-api} 加进测试依赖
+ * （那个库的约束是只能 {@code compileOnly}）。
  *
  * <p>已实测的三个版本：
  * <ul>

@@ -1,10 +1,9 @@
 package app.xuan.doubaoslide;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
+import io.github.libxposed.api.XposedInterface;
 
 /**
  * 棋盘守卫：只在 26 键字母面上启用下滑手势。
@@ -42,46 +41,56 @@ final class BoardGuard {
     }
 
     /** @return 是否装好；false 表示模块会整体保持不启用（键盘原样）。 */
-    static boolean install(ClassLoader classLoader) {
-        Class<?> cls;
-        try {
-            cls = XposedHelpers.findClassIfExists(JNI_CLASS, classLoader);
-        } catch (Throwable t) {
-            Log.e("查找 " + JNI_CLASS + " 失败", t);
-            return false;
-        }
+    static boolean install(XposedInterface xp, ClassLoader classLoader) {
+        Class<?> cls = XposedEntry.findClass(classLoader, JNI_CLASS);
         if (cls == null) {
             Log.w("找不到 " + JNI_CLASS + "，模块将不启用（输入法版本可能变了）");
             return false;
         }
 
+        Method method = null;
         try {
-            getCurrentKbdType = XposedHelpers.findMethodExactIfExists(cls, "getCurrentKbdType");
+            method = cls.getDeclaredMethod("getCurrentKbdType");
+        } catch (NoSuchMethodException e) {
+            method = null;                  // 方法没了 = 签名漂移，下面统一报
         } catch (Throwable t) {
             Log.e("查找 getCurrentKbdType 失败", t);
         }
-        if (getCurrentKbdType == null) {
+        if (method == null) {
             Log.w("找不到 getCurrentKbdType，模块将不启用");
             return false;
         }
+        getCurrentKbdType = method;
         try {
             // 现在它是 public，不设也能调；设一次是为了它哪天变成包私有时不会静默失效
             // （静默失效的表现是模块悄悄不工作，排查起来很费劲）。
-            getCurrentKbdType.setAccessible(true);
+            method.setAccessible(true);
         } catch (Throwable t) {
             Log.w("getCurrentKbdType 无法设为可访问，继续按 public 调用：" + t);
         }
 
-        try {
-            XposedBridge.hookAllConstructors(cls, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    // 构造函数里对象还没初始化完，这里只留引用，业务逻辑放到用的时候。
-                    instance = param.thisObject;
-                }
-            });
-        } catch (Throwable t) {
-            Log.e("监听 KeyboardJni 构造函数失败", t);
+        // 等价于 legacy 的 hookAllConstructors：逐个构造函数挂 chain 钩子。
+        int hooked = 0;
+        for (Constructor<?> ctor : cls.getDeclaredConstructors()) {
+            try {
+                xp.hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            // 构造函数里对象还没初始化完，这里只留引用，业务逻辑放到用的时候。
+                            Object result = chain.proceed();
+                            Object self = chain.getThisObject();
+                            if (self != null) {
+                                instance = self;
+                            }
+                            return result;
+                        });
+                hooked++;
+            } catch (Throwable t) {
+                Log.e("监听 KeyboardJni 构造函数失败", t);
+            }
+        }
+        if (hooked == 0) {
+            Log.w("KeyboardJni 没有可挂的构造函数，模块将不启用");
             return false;
         }
 

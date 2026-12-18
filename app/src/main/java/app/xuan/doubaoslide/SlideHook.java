@@ -1,16 +1,21 @@
 package app.xuan.doubaoslide;
 
+import android.content.Context;
 import android.view.View;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedInterface.Chain;
+import io.github.libxposed.api.XposedInterface.ExceptionMode;
+import io.github.libxposed.api.XposedInterface.Hooker;
+import io.github.libxposed.api.XposedInterface.Invoker;
 
 import app.xuan.doubaoslide.GestureGate.Verdict;
 
@@ -58,6 +63,11 @@ import static app.xuan.doubaoslide.GestureGate.ACTION_UP;
  *   其余（轻点 / 上滑 / 横滑） 原样补发整段事件流，引擎照原生规则处理
  *   见过第二根手指（action=5）跳过快捷键判定，一律补发（位移归属不可信）
  * </pre>
+ *
+ * <p><b>补发怎么绕开自己的钩子。</b>legacy 版的反射调用会再次走进钩子，靠
+ * {@code ThreadLocal REPLAYING} 放行。libxposed API 102 改为
+ * {@link Invoker.Type#ORIGIN}：直接调到原方法，跳过整条钩子链——不需要重入标记，
+ * 也不受其他模块钩子的影响。
  */
 final class SlideHook {
 
@@ -67,9 +77,15 @@ final class SlideHook {
      * <p>装配失败时 {@link #install} 返回 false，但**光看返回值不够**：返回值只是
      * "动作通道接上了没有"，钩子本身可能已经挂好。豆包升级后 {@code nativeTouch}
      * 签名一变，{@link #install} 会在这里失败——那正是要告诉用户"版本不兼容"的时刻，
-     * 所以这个状态要能一路传到设置页。
+     * 所以这个状态要能一路传到设置页（经 ImeService 构造时的心跳）。
      */
     static volatile boolean HOOKED;
+
+    /** 动作通道的构造钩子装上了没有；心跳里的 {@code svc=} 就是它。 */
+    static volatile boolean SERVICE_READY;
+
+    /** 本进程的「创建时心跳」只报一次（第一个 ImeService 构造时）；设置页 ping 的回报不受它限制。 */
+    private static volatile boolean heartbeated;
 
     private static final String KEYBOARD_VIEW = "com.bytedance.android.input.keyboard.KeyboardView";
     private static final String IME_SERVICE = "com.bytedance.android.doubaoime.ImeService";
@@ -92,21 +108,8 @@ final class SlideHook {
         SHORTCUTS = Collections.unmodifiableMap(map);
     }
 
-    /**
-     * 补发时重入钩子的标记。
-     *
-     * <p>反射调用 {@code nativeTouch} 会再次走进这个钩子（Xposed 钩的是方法本身），
-     * 没有这个标记，补发的 DOWN 会被自己再扣一次，形成死循环。
-     */
-    private static final ThreadLocal<Boolean> REPLAYING = new ThreadLocal<Boolean>() {
-        @Override
-        protected Boolean initialValue() {
-            return Boolean.FALSE;
-        }
-    };
-
-    /** 补发用的方法句柄，免得每次反射查找。 */
-    private static volatile Method nativeTouch;
+    /** 补发用的原方法调用器（跳过所有钩子链，见类注释）。 */
+    private static volatile Invoker<?, Method> touchInvoker;
 
     /**
      * 钩子目标是否带第 6 个参数（延迟追踪 id）。
@@ -155,14 +158,15 @@ final class SlideHook {
      *         触摸钩子装上但 ImeService 监听失败时也返回 false——这时手势能判，
      *         但没有执行动作的通道，等于不完整。
      */
-    static boolean install(ClassLoader classLoader) {
-        Class<?> keyboardView;
-        try {
-            keyboardView = XposedHelpers.findClassIfExists(KEYBOARD_VIEW, classLoader);
-        } catch (Throwable t) {
-            Log.e("查找 " + KEYBOARD_VIEW + " 失败", t);
-            return false;
-        }
+    static boolean install(XposedInterface xp, ClassLoader classLoader) {
+        // 先挂 ImeService 的构造钩子：它带来两样东西——动作通道的输入连接，
+        // 以及一个能往模块 App 报心跳的 Context。顺序反过来的话，nativeTouch
+        // 找不到时会提前返回，连"钩子没挂上"这个状态都报不回去（设置页会误显示成
+        // "还没注入"）。
+        boolean serviceReady = hookImeService(xp, classLoader);
+        SERVICE_READY = serviceReady;
+
+        Class<?> keyboardView = XposedEntry.findClass(classLoader, KEYBOARD_VIEW);
         if (keyboardView == null) {
             Log.w("找不到 " + KEYBOARD_VIEW + "，模块未挂载");
             return false;
@@ -178,19 +182,20 @@ final class SlideHook {
         }
 
         try {
-            target.setAccessible(true);
-            nativeTouch = target;
             Class<?>[] params = target.getParameterTypes();
             traceIdArg = HookSignature.hasTraceId(params);
             deferredKeyArg = HookSignature.hasDeferredKey(params);
-            XposedBridge.hookMethod(target, TOUCH_HOOK);
+            Invoker<?, Method> invoker = xp.getInvoker(target);
+            invoker.setType(Invoker.Type.ORIGIN);
+            touchInvoker = invoker;
+            xp.hook(target)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(TOUCH_HOOKER);
             HOOKED = true;
         } catch (Throwable t) {
             Log.e("挂载 nativeTouch 失败", t);
             return false;
         }
-
-        boolean serviceReady = hookImeService(classLoader);
 
         if (serviceReady) {
             Log.always("手势闸门就绪：C 复制 / V 粘贴 / X 剪切 / A 全选 / Z 撤销");
@@ -219,17 +224,23 @@ final class SlideHook {
      * <p>补发的原则是"照抄原事件"：追踪 id 与 deferred key 都用该事件自己带的那个，
      * 没有原事件可用（例如归还的 DOWN）就沿用手势按下时的值。编造一个新值会让引擎的
      * 延迟轨迹里出现对不上的段。
+     *
+     * <p>走 {@link Invoker.Type#ORIGIN}：直接到原方法，跳过所有钩子（包括本模块的）。
      */
-    private static void invokeTouch(Method method, View view, long handle,
+    private static void invokeTouch(View view, long handle,
                                     int x, int y, int action, long time, long trace,
                                     int deferredKey)
             throws IllegalAccessException, InvocationTargetException {
+        Invoker<?, Method> invoker = touchInvoker;
+        if (invoker == null) {
+            throw new IllegalStateException("nativeTouch 调用器未就绪");
+        }
         if (deferredKeyArg) {
-            method.invoke(view, handle, x, y, action, time, trace, deferredKey);
+            invoker.invoke(view, handle, x, y, action, time, trace, deferredKey);
         } else if (traceIdArg) {
-            method.invoke(view, handle, x, y, action, time, trace);
+            invoker.invoke(view, handle, x, y, action, time, trace);
         } else {
-            method.invoke(view, handle, x, y, action, time);
+            invoker.invoke(view, handle, x, y, action, time);
         }
     }
 
@@ -238,11 +249,12 @@ final class SlideHook {
      *
      * <p>0 是安全的缺省：引擎自己在非 {@code soft_view} 窗口也传 0，native 侧必须容得下。
      */
-    private static long traceIdOf(XC_MethodHook.MethodHookParam param) {
-        if (param.args == null || param.args.length < 6) {
+    private static long traceIdOf(Chain chain) {
+        List<Object> args = chain.getArgs();
+        if (args == null || args.size() < 6) {
             return 0L;
         }
-        Object value = param.args[5];
+        Object value = args.get(5);
         return value instanceof Number ? ((Number) value).longValue() : 0L;
     }
 
@@ -253,55 +265,100 @@ final class SlideHook {
      * {@code nativeTouch}：正常路径是 0，只有豆包的延迟按键回放（{@code mDeferredKey}）
      * 才非 0。0 是正常路径的取值，所以旧签名补 0 不会制造差异。
      */
-    private static int deferredKeyOf(XC_MethodHook.MethodHookParam param) {
-        if (param.args == null || param.args.length < 7) {
+    private static int deferredKeyOf(Chain chain) {
+        List<Object> args = chain.getArgs();
+        if (args == null || args.size() < 7) {
             return 0;
         }
-        Object value = param.args[6];
+        Object value = args.get(6);
         return value instanceof Number ? ((Number) value).intValue() : 0;
     }
 
     /**
-     * 记住 ImeService 实例，动作层靠它拿输入连接。
+     * 记住 ImeService 实例，动作层靠它拿输入连接；顺手报一次心跳。
      *
      * <p>豆包会同时留不止一个实例，只有被绑定的那个有连接（实测），所以既要都留下，
      * 也要在使用时挨个问。
+     *
+     * <p>心跳也在这里发：ImeService 是 Context，诊断广播需要它才能跨进程上报；
+     * 装配阶段拿不到 Context。{@code HOOKED} / {@code SERVICE_READY} 在 ImeService 构造前
+     * 已经定下，所以这里的两个状态就是最终状态。
+     *
+     * @return 是否接上了输入连接的来源；false 表示手势能判但没有执行动作的通道。
      */
-    /** @return 是否接上了输入连接的来源；false 表示手势能判但没有执行动作的通道。 */
-    private static boolean hookImeService(ClassLoader classLoader) {
-        Class<?> service;
-        try {
-            service = XposedHelpers.findClassIfExists(IME_SERVICE, classLoader);
-        } catch (Throwable t) {
-            Log.e("查找 " + IME_SERVICE + " 失败", t);
-            return false;
-        }
+    private static boolean hookImeService(XposedInterface xp, ClassLoader classLoader) {
+        Class<?> service = XposedEntry.findClass(classLoader, IME_SERVICE);
         if (service == null) {
             Log.w("找不到 " + IME_SERVICE + "，快捷键将找不到输入连接");
             return false;
         }
-        try {
-            XposedBridge.hookAllConstructors(service, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Actions.captureService(param.thisObject);
-                }
-            });
-        } catch (Throwable t) {
-            Log.e("监听 ImeService 构造函数失败", t);
+        // 等价于 legacy 的 hookAllConstructors + afterHookedMethod。
+        int hooked = 0;
+        for (Constructor<?> ctor : service.getDeclaredConstructors()) {
+            try {
+                xp.hook(ctor)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            Actions.captureService(chain.getThisObject());
+                            return result;
+                        });
+                hooked++;
+            } catch (Throwable t) {
+                Log.e("监听 ImeService 构造函数失败", t);
+            }
+        }
+        if (hooked == 0) {
             return false;
+        }
+
+        // 心跳要等 Context 真正可用再发：构造钩子里的 ImeService 还没 attachBaseContext，
+        // 调 getContentResolver() 会 NPE（实测）。onCreate 在 attach 之后由系统调用，
+        // 时间点是安全的，而且不依赖 nativeTouch 钩子——签名漂移时照样能报 hooked=false。
+        try {
+            Method onCreate = service.getMethod("onCreate");
+            xp.hook(onCreate)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        maybeHeartbeat(chain.getThisObject());
+                        return result;
+                    });
+        } catch (NoSuchMethodException e) {
+            // 没有 onCreate 也不致命：第一次按键时（onDown 里 view.getContext()）会补报。
+            Log.w("找不到 ImeService.onCreate，心跳改在首次按键时报");
+        } catch (Throwable t) {
+            Log.e("监听 ImeService.onCreate 失败", t);
         }
         return true;
     }
 
-    private static final XC_MethodHook TOUCH_HOOK = new XC_MethodHook() {
+    /** 本进程只报一次心跳；不是 Context 或已报过就跳过。 */
+    private static void maybeHeartbeat(Object instance) {
+        if (!(instance instanceof Context)) {
+            return;
+        }
+        // Context 记下来供设置页查询时的回报用（见 Log.reportStatus）。
+        Log.rememberContext((Context) instance);
+        if (heartbeated) {
+            return;
+        }
+        heartbeated = true;
+        Log.heartbeat((Context) instance, XposedEntry.processName(), HOOKED, SERVICE_READY);
+    }
+
+    /**
+     * 触摸钩子。返回 true 的判断由 {@link #dispatch} 给出：
+     * 扣住 = 不调用 {@code chain.proceed()}、直接返回 null（原方法是 void）；
+     * 放行 = {@code chain.proceed()}，把原方法（及其下游钩子）照常跑完。
+     */
+    private static final Hooker TOUCH_HOOKER = new Hooker() {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
-            if (Boolean.TRUE.equals(REPLAYING.get())) {
-                return;                     // 我们自己补发的事件，原样放行
-            }
+        public Object intercept(Chain chain) throws Throwable {
             try {
-                dispatch(param);
+                if (dispatch(chain)) {
+                    return null;                // 扣住，不带引擎玩
+                }
             } catch (Throwable t) {
                 // 处理失败就把状态清干净、把这一下交给引擎：宁可打出一个字母，
                 // 也不要因为模块异常把用户的触摸吃掉。
@@ -313,20 +370,27 @@ final class SlideHook {
                 GATE.reset();
                 GESTURE.reset();
             }
+            // proceed 抛的是原方法自己抛的异常，原样交回框架（吞掉会掩盖引擎的错误）。
+            return chain.proceed();
         }
     };
 
-    private static void dispatch(XC_MethodHook.MethodHookParam param) {
-        // 每根手指只查一次配置有没有变（一次 stat）。放在这里是为了让下面那行
-        // DEBUG 事件日志也用上刚读到的值。
-        if (((Number) param.args[3]).intValue() == ACTION_DOWN) {
+    /**
+     * 处理一条事件。
+     *
+     * @return true = 扣住（不要调用原方法）；false = 放行（调用 chain.proceed()）
+     */
+    private static boolean dispatch(Chain chain) {
+        long handle = ((Number) chain.getArg(0)).longValue();
+        int x = ((Number) chain.getArg(1)).intValue();
+        int y = ((Number) chain.getArg(2)).intValue();
+        int action = ((Number) chain.getArg(3)).intValue();
+        long time = ((Number) chain.getArg(4)).longValue();
+        // 每根手指只查一次配置有没有变。放在这里是为了让下面那行 DEBUG 事件日志
+        // 也用上刚读到的值。
+        if (action == ACTION_DOWN) {
             Log.refresh();
         }
-        long handle = ((Number) param.args[0]).longValue();
-        int x = ((Number) param.args[1]).intValue();
-        int y = ((Number) param.args[2]).intValue();
-        int action = ((Number) param.args[3]).intValue();
-        long time = ((Number) param.args[4]).longValue();
         // 标定用：看清引擎实际透出哪些动作码（0 按下 / 1 抬起 / 2 移动 / 5 第二根手指）。
         if (Log.DEBUG) {
             Log.i("事件 action=" + action + " handle=" + handle + " " + x + "," + y
@@ -334,17 +398,17 @@ final class SlideHook {
         }
 
         if (action == ACTION_DOWN) {
-            onDown(param, handle, x, y, time);
-            return;
+            return onDown(chain, handle, x, y, time);
         }
 
         if (action == ACTION_UP) {
             cancelHandBack();
             Verdict verdict = GATE.onUp(x, y);
             if (verdict != Verdict.PASS) {
-                finish(param, x, y, time, verdict);
+                finish(chain, x, y, time, verdict);
+                return true;                // 无论哪种结局，这一下 UP 都不交给引擎
             }
-            return;                         // PASS = 不是我们扣下的手势，原样放行
+            return false;                   // PASS = 不是我们扣下的手势，原样放行
         }
 
         // "该吞还是该放"只由 GestureGate 一处决定。这里不再自己判断 LEAVE，
@@ -357,11 +421,11 @@ final class SlideHook {
                 // 长按浮层里开始横向选字：这一下从此归引擎，模块不再扣事件、不再触发。
                 Log.i("长按选字：横向拖动交给引擎 " + x + "," + y + " maxDy=" + GATE.maxDy());
             }
-            return;                         // 不是我们扣下的手势（含已归还时的 LEAVE），一律放行
+            return false;
         }
         // LEAVE 不进补发缓冲：它不是手指的位移，补发回去只会让引擎把它当成一次抖动。
         if (action != ACTION_LEAVE) {
-            GESTURE.recordMove(x, y, action, time, traceIdOf(param), deferredKeyOf(param));
+            GESTURE.recordMove(x, y, action, time, traceIdOf(chain), deferredKeyOf(chain));
             if (Log.DEBUG) {
                 Log.i("扣住 MOVE action=" + action + " " + x + "," + y);
                 if (action == ACTION_POINTER_DOWN) {
@@ -369,20 +433,25 @@ final class SlideHook {
                 }
             }
         }
-        param.setResult(null);              // 扣住：等 UP 时再决定补发哪段
+        return true;                        // 扣住：等 UP 时再决定补发哪段
     }
 
-    private static void onDown(XC_MethodHook.MethodHookParam param, long handle,
-                               int x, int y, long time) {
+    private static boolean onDown(Chain chain, long handle, int x, int y, long time) {
         // 只有第一根手指会走到这里（第二根是 action=5，由 GestureGate.onEvent 处理）。
         // 无论后面走哪条路，先清一次状态：把"上一条事件流丢了 UP"的残局收干净。
         GATE.reset();
         GESTURE.reset();
 
-        if (!(param.thisObject instanceof View)) {
-            return;
+        Object thisObject = chain.getThisObject();
+        if (!(thisObject instanceof View)) {
+            return false;
         }
-        View view = (View) param.thisObject;
+        View view = (View) thisObject;
+        Log.rememberContext(view.getContext());
+        // 兜底心跳：onCreate 的钩子没挂上时，第一次按键仍然能把注入状态报回去。
+        if (!heartbeated) {
+            maybeHeartbeat(view.getContext());
+        }
         int w = view.getWidth();
         int h = view.getHeight();
 
@@ -398,22 +467,22 @@ final class SlideHook {
                     + (letterBoard ? " 字母=" + letter : ""));
         }
         if (!letterBoard) {
-            return;
+            return false;
         }
         String action = SHORTCUTS.get(letter);
         if (GATE.onDown(x, y, h, action) != Verdict.CAPTURE) {
-            return;                         // 未映射的键，引擎全看
+            return false;                   // 未映射的键，引擎全看
         }
 
         GESTURE.begin(view, handle, x, y, time, letter, action,
-                traceIdOf(param), deferredKeyOf(param));
+                traceIdOf(chain), deferredKeyOf(chain));
         scheduleHandBack(view);
         if (Log.DEBUG) {
             Log.i("扣住 DOWN " + x + "," + y + " 字母=" + letter + " (" + w + "x" + h + ")");
         }
 
         // 关键一步：引擎看不到这次按下，也就不会往它自己的组合缓冲区里放字母。
-        param.setResult(null);
+        return true;
     }
 
     /**
@@ -423,19 +492,19 @@ final class SlideHook {
      * {@link GestureGate}，这里只做动作。{@code PASS} 不会走到这里——那说明这一下
      * 从一开始就不是我们扣住的。
      */
-    private static void finish(XC_MethodHook.MethodHookParam param,
-                               int x, int y, long time, Verdict verdict) {
+    private static void finish(Chain chain, int x, int y, long time, Verdict verdict) {
         Gesture g = GESTURE;
         boolean handed = GATE.handedBack();
-        param.setResult(null);              // 无论哪种结局，这一下 UP 都不交给引擎
+        Object thisObject = chain.getThisObject();
+        View view = thisObject instanceof View ? (View) thisObject : null;
 
         switch (verdict) {
             case FIRE: {
-                if (param.thisObject instanceof View) {
-                    Actions.haptic((View) param.thisObject);
+                if (view != null) {
+                    Actions.haptic(view);
                 }
                 boolean ok = Actions.perform(g.action);
-                // 执行结果落盘：设置页靠它回答"模块还可用吗"。分类见 Actions.LAST_RESULT。
+                // 执行结果上报：设置页靠它回答"模块还可用吗"。分类见 Actions.LAST_RESULT。
                 Log.fire(g.action, Actions.LAST_RESULT);
                 if (Log.DEBUG) {
                     Log.i("手势 " + g.letter + " -> " + g.action + " ok=" + ok
@@ -445,7 +514,7 @@ final class SlideHook {
                 if (handed) {
                     // 引擎收到过归还的 DOWN，组合区里正躺着这个字母。撤掉它，
                     // 否则它会在下一次提交时一起进编辑框。
-                    revokeComposition(param, x, y, time, g);
+                    revokeComposition(view, x, y, time, g, deferredKeyOf(chain));
                 }
                 break;
             }
@@ -456,14 +525,15 @@ final class SlideHook {
                             + " 与 " + GATE.fireAt() + " 之间");
                 }
                 if (handed) {
-                    revokeComposition(param, x, y, time, g);
+                    revokeComposition(view, x, y, time, g, deferredKeyOf(chain));
                 }
                 break;
             case REPLAY:
                 // 轻点、上滑、横滑、多指：按原坐标、原时间戳、原顺序整段送回，引擎照
                 // 它自己的规则处理。上滑输符号就是在这里恢复的；多指时位移归属不可信，
                 // 只能这样。已经归还过的手势不再重发 DOWN——引擎手里已经有了。
-                replayGesture(param, x, y, time, g, !handed);
+                replayGesture(view, x, y, time, g, !handed,
+                        traceIdOf(chain), deferredKeyOf(chain));
                 break;
             default:
                 break;
@@ -528,21 +598,17 @@ final class SlideHook {
      */
     private static void handBack(View view, long handle, int x0, int y0,
                                  long downTime, long trace, int deferredKey) {
-        Method method = nativeTouch;
-        if (method == null || view == null) {
-            // 反射目标与调用目标都先判空：这条红线不是形式主义，输入法崩一次的代价太高。
+        if (touchInvoker == null || view == null) {
+            // 调用器与调用目标都先判空：这条红线不是形式主义，输入法崩一次的代价太高。
             return;
         }
-        REPLAYING.set(Boolean.TRUE);
         try {
-            invokeTouch(method, view, handle, x0, y0, ACTION_DOWN, downTime, trace, deferredKey);
+            invokeTouch(view, handle, x0, y0, ACTION_DOWN, downTime, trace, deferredKey);
             if (Log.DEBUG) {
                 Log.i("长按归还：" + GESTURE.letter + " 引擎开始长按计时");
             }
         } catch (Throwable t) {
             Log.e("长按归还失败，这一下继续按原规则处理", t);
-        } finally {
-            REPLAYING.remove();
         }
     }
 
@@ -556,24 +622,18 @@ final class SlideHook {
      * <p>只在"引擎只见过 DOWN"时可靠：实测 DOWN 后跟一次 MOVE 再 CANCEL，候选栏
      * 不会回到空白。所以归还之后 MOVE 仍然扣住不转发。
      */
-    private static void revokeComposition(XC_MethodHook.MethodHookParam param,
-                                          int x, int y, long time, Gesture g) {
-        Method method = nativeTouch;
-        if (method == null || !(param.thisObject instanceof View)) {
+    private static void revokeComposition(View view, int x, int y, long time,
+                                          Gesture g, int deferred) {
+        if (touchInvoker == null || view == null) {
             return;
         }
-        View view = (View) param.thisObject;
-        int deferred = deferredKeyOf(param);
-        REPLAYING.set(Boolean.TRUE);
         try {
-            invokeTouch(method, view, g.handle, x, y, ACTION_CANCEL, time, g.traceId, deferred);
+            invokeTouch(view, g.handle, x, y, ACTION_CANCEL, time, g.traceId, deferred);
             if (Log.DEBUG) {
                 Log.i("撤回预编辑：" + g.letter + "（CANCEL）");
             }
         } catch (Throwable t) {
             Log.e("撤回预编辑失败，字母可能留在引擎组合区", t);
-        } finally {
-            REPLAYING.remove();
         }
     }
 
@@ -584,35 +644,29 @@ final class SlideHook {
      * 它把上滑看成点击。时间戳照传，但 1.5.6 的 JNI 桥会丢弃它（`doc/07` §1.3.1）——
      * 救回上滑的是顺序与坐标，不是时间。
      */
-    private static void replayGesture(XC_MethodHook.MethodHookParam param,
-                                      int x, int y, long time, Gesture g, boolean sendDown) {
-        Method method = nativeTouch;
-        if (method == null || !(param.thisObject instanceof View)) {
+    private static void replayGesture(View view, int x, int y, long time, Gesture g,
+                                      boolean sendDown, long upTrace, int upDeferred) {
+        if (touchInvoker == null || view == null) {
             // 没有补发通道，至少把字母提交出去，别让这次点击凭空消失。
             Actions.commitLetter(g.letter);
             return;
         }
-        View view = (View) param.thisObject;
 
-        // 整段补发共用一个守卫：DOWN 与 MOVE 之间不能有"钩子重新武装"的窗口。
         // 已经归还过的手势，引擎手里本来就有 DOWN，这里只补后半段。
         // 这个名字是"引擎是否已经有 DOWN"，不是"我们是否发出过 DOWN"——异常分支靠它
         // 决定该不该直接提交字母，读反就会把字母提交两次。
         boolean engineHasDown = !sendDown;
-        long upTrace = traceIdOf(param);
-        int upDeferred = deferredKeyOf(param);
-        REPLAYING.set(Boolean.TRUE);
         try {
             if (sendDown) {
-                invokeTouch(method, view, g.handle, g.x0, g.y0, ACTION_DOWN, g.downTime,
+                invokeTouch(view, g.handle, g.x0, g.y0, ACTION_DOWN, g.downTime,
                         g.traceId, g.deferredKey);
                 engineHasDown = true;
             }
             for (int i = 0; i < g.moveCount; i++) {
-                invokeTouch(method, view, g.handle, g.moveX[i], g.moveY[i],
+                invokeTouch(view, g.handle, g.moveX[i], g.moveY[i],
                         g.moveAction[i], g.moveTime[i], g.moveTrace[i], g.moveDeferredKey[i]);
             }
-            invokeTouch(method, view, g.handle, x, y, ACTION_UP, time, upTrace, upDeferred);
+            invokeTouch(view, g.handle, x, y, ACTION_UP, time, upTrace, upDeferred);
             if (Log.DEBUG) {
                 Log.i("补发手势：" + g.letter + " moves=" + g.moveCount + " dy=" + (y - g.y0)
                         + (sendDown ? "" : " 后半段"));
@@ -627,8 +681,6 @@ final class SlideHook {
                 Log.e("补发 DOWN 失败，改为直接提交字母", t);
                 Actions.commitLetter(g.letter);
             }
-        } finally {
-            REPLAYING.remove();
         }
     }
 

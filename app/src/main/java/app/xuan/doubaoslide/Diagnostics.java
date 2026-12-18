@@ -14,12 +14,12 @@ import java.util.Set;
  * <p>为什么单独成类：这是**文件格式的解析**，不依赖 {@code Activity}，也不该和排版混在一起。
  * 混在设置页里时，一个六百行的类同时管 UI、文件权限和解析，改哪一处都要先读完另外两处。
  *
- * <p>写入方是输入法进程（另一个 UID），读取方是设置页。格式一旦改动两边都要跟着改——
- * 所以格式只在这里和 {@link Log} 里各出现一次。
+ * <p>写入方是输入法进程（经 {@link DiagReceiver} 跨进程上报后落在模块 App 的私有目录），
+ * 读取方是设置页。格式一旦改动两边都要跟着改——所以格式只在这里和 {@link Log} 里各出现一次。
  */
 final class Diagnostics {
 
-    /** 键盘所在的主进程名。心跳文件里四个进程都会写，只有这一行代表键盘。 */
+    /** 键盘所在的主进程名。心跳只由构造出 ImeService 的进程写，也就是它。 */
     static final String IME_PKG = "com.bytedance.android.doubaoime";
 
     private Diagnostics() {
@@ -27,12 +27,10 @@ final class Diagnostics {
 
     /** 一次读到的全部诊断状态。字段直接对应设置页上的一句话或一行。 */
     static final class Snapshot {
-        /** 找到键盘主进程那一行。心跳只在注入时写一次，所以"有这一行"≈"注入过"。 */
+        /** 找到键盘主进程那一行。心跳由 ImeService 创建时写、设置页打开时刷新，所以"有这一行"≈"注入过"。 */
         boolean found;
         String ageText = "未知时间";
         String detail = "无记录（模块可能还没注入过）";
-        /** 配置文件此刻读不读得到。两种失败要在状态句里说成不同的话。 */
-        boolean configReadable;
         /** 钩子挂上了没有。false = 豆包改了钩子目标，模块抓不到按键。 */
         boolean hooked = true;
         /** 旧版心跳没有 hooked= 字段，这时不能判"没挂上"，只能说不知道。 */
@@ -47,21 +45,18 @@ final class Diagnostics {
     }
 
     /**
-     * 读心跳与执行结果。
+     * 读心跳与执行结果。{@code dir} 是模块 App 的私有目录（{@code getFilesDir()}）。
      *
-     * <p>心跳里四个进程（主进程、{@code :upgrade}、{@code :push}、{@code :sandboxed_process0}）
-     * 都会往同一个文件追加，"最后一行"经常是无关的子进程。这里只认键盘所在的**主进程**
-     * 那一行，其它进程只报个数。
+     * <p>心跳只认键盘所在的**主进程**那一行（{@link #IME_PKG}），其它进程名只报个数。
      */
-    static Snapshot read(File prefsFile) {
+    static Snapshot read(File dir) {
         Snapshot s = new Snapshot();
-        if (prefsFile == null) {
+        if (dir == null) {
             s.detail = "未知";
             return s;
         }
-        s.configReadable = prefsFile.exists() && prefsFile.canRead();
 
-        File file = new File(prefsFile.getParentFile(), Config.HEARTBEAT);
+        File file = new File(dir, Config.HEARTBEAT);
         if (!file.exists() || file.length() == 0) {
             return s;
         }
@@ -94,7 +89,7 @@ final class Diagnostics {
             s.hooked = main.contains("hooked=true");
             s.svcKnown = true;
             s.svc = main.contains("svc=true");
-            readLastFire(file.getParentFile(), s);
+            readLastFire(dir, s);
         } catch (Throwable t) {
             // 设置页的诊断区是只读展示，读坏了要说出来，不能让它显示成"一切正常"。
             s.detail = "读取失败：" + t;
@@ -182,7 +177,7 @@ final class Diagnostics {
         }
     }
 
-    /** 详情行：pid 与启动时刻。这两个值要字符对齐，所以设置页用等宽字体显示。 */
+    /** 详情行：pid 与最近一次上报时刻。这两个值要字符对齐，所以设置页用等宽字体显示。 */
     private static String detailOf(String line) {
         String[] parts = line.split(" ", 3);
         String pid = parts.length > 2 ? parts[2] : "";
@@ -192,8 +187,8 @@ final class Diagnostics {
             time = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(ms));
         } catch (Throwable t) {
             // 时间解析不出来只影响这一行的可读性，pid 照常显示；记一行，别留空 catch。
-            android.util.Log.w("DoubaoSlideDiag", "心跳启动时刻解析失败：" + t);
+            android.util.Log.w("DoubaoSlideDiag", "心跳上报时刻解析失败：" + t);
         }
-        return (pid.isEmpty() ? "" : pid + "，") + (time.isEmpty() ? "" : time + " 启动");
+        return (pid.isEmpty() ? "" : pid + "，") + (time.isEmpty() ? "" : time + " 上报");
     }
 }

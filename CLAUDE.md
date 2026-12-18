@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 这是什么
 
-一个**没有 Activity 的 APK**：靠清单里的 `xposedmodule` meta-data + `assets/xposed_init` 让 LSPosed 认出它，作用域只有 `com.bytedance.android.doubaoime`。运行时在豆包输入法的 `KeyboardView.nativeTouch(long handle, int x, int y, int action, long time)` 上挂钩，把「按住字母向下滑」翻译成快捷键。
+一个 **libxposed API 102 模块**：APK 根目录的 `META-INF/xposed/module.prop` + `java_init.list` + `scope.list` 让 LSPosed 认出它，作用域只有 `com.bytedance.android.doubaoime`，入口类 `XposedEntry` 继承 `XposedModule`。模块在自己的进程里带一个设置页（`SettingsActivity`）；运行时在豆包输入法的 `KeyboardView.nativeTouch` 上挂钩（5/6/7 参三种签名都认，见 `HookSignature`），把「按住字母向下滑」翻译成快捷键。
 
 本文件是仓库手册（唯一权威）。仓内还有一个 [`AGENTS.md`](AGENTS.md)，是给 Codex / agy 的
 **导航入口**，只放摘要与链接、冲突时以本文件为准。工作区级的中文写作与证据分级规则在
@@ -37,9 +37,10 @@ sh tools/adb-root.sh 'ls -t /data/adb/lspd/log/modules_*.log | head -1'
 **手势行为没有自动化测试，也没接 CI。** 唯一验收是真机手势 + 模块日志 + 控件树，
 结论和证据等级写进 `ACCEPTANCE.md`。**改任何手势行为，都在那里补一行实测记录。**
 
-纯 JVM 的判定与几何有单元测试（`GestureGateTest` 32 项 + `GeometryTest` 11 项），
-跑 `./gradlew :app:testDebugUnitTest`。它们锁五段判定（含多指、死区、阈值边界、LEAVE 语义）
-和真机实测过的坐标命中；**不覆盖**反射、`InputConnection`、渲染，绿了也不代表手势对。
+纯 JVM 的判定、几何与签名契约有单元测试（`GestureGateTest` 32 项 + `GeometryTest` 11 项 +
+`HookSignatureTest` 10 项，共 53 项），跑 `./gradlew :app:testDebugUnitTest`。它们锁五段判定
+（含多指、死区、阈值边界、LEAVE 语义）和真机实测过的坐标命中；**不覆盖** libxposed 钩子、
+`InputConnection`、渲染，绿了也不代表手势对。
 lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截）。
 
 **标定**：`nativeTouch` 收的是视图局部坐标（本机视图 1080×909、顶边在屏幕 y=1401）。
@@ -56,21 +57,22 @@ lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截�
 
 ## 架构
 
-十一个类，边界别混：
+十二个类，边界别混：
 
 | 类 | 职责 |
 |---|---|
-| `XposedEntry` | 按包名注入；不是目标包直接 return；`System.setProperty` 做跨 ClassLoader 去重；装配不完整时打警告 |
+| `XposedEntry` | `extends XposedModule`：`onPackageReady` 按包名注入；`System.setProperty` 做跨 ClassLoader 去重；装配不完整时打警告；装配之后挂设置页查询监听 |
 | `BoardGuard` | 棋盘守卫：`KeyboardJni.getCurrentKbdType()` 只认 `0`(拼音 26) / `2`(英文 26)，其余棋盘一律不武装 |
 | `Geometry` | 比例化键位模型（按视图高度缩放），坐标 → 字母 |
 | `GestureGate` | 纯判定状态机（`PASS`/`CAPTURE`/`FIRE`/`DEAD`/`REPLAY`/`HANDBACK`），不碰反射与 `View`，JVM 可测 |
-| `SlideHook` | 反射调用 `nativeTouch`、扣事件、按判定结论补发；判定本身不在这里 |
+| `SlideHook` | 用 libxposed hook 挂 `nativeTouch`、扣事件、按判定结论补发（`Invoker.Type.ORIGIN` 直接调原方法）；判定本身不在这里 |
 | `HookSignature` | 钩子签名契约：认 `nativeTouch` 的 5 参（≤1.5.3）、6 参（1.5.6 起）与 7 参（1.5.11 起）三种；纯 Java，JVM 可测 |
 | `Actions` | 动作层：`InputConnection.performContextMenuAction`，copy/paste 有剪贴板兜底 |
-| `Log` | 日志出口：`i` 受 `DEBUG` 控制、`always` 生命周期、`once` 预期内失败只打一次、`e` 异常带堆栈；`refresh()` 每根手指读一次配置，`heartbeat()` 供设置页显示注入状态 |
-| `Config` | 设置项的存储契约（prefs 名、键名、默认值）。模块 App 写、注入进程读，两端必须同名 |
-| `SettingsActivity` | 设置页：一个 DEBUG 开关 + 一屏诊断。跑在模块自己的进程里，不在豆包进程里 |
+| `Log` | 日志出口与诊断上报：`i` 受 `DEBUG` 控制、`always` 生命周期、`once` 预期内失败只打一次、`e` 异常带堆栈；`refresh()` 每根手指读一次远程配置；`heartbeat()` / `fire()` 经 `DiagReceiver` 广播报回设置页；`attachPrefs()` 监听设置页的 ping |
+| `Config` | 存储契约：远程配置 group 名、键名、默认值、诊断广播的 extras 与令牌键。模块 App 写、注入进程读，两端必须同名 |
+| `SettingsActivity` | 设置页：一个 DEBUG 开关 + 一屏诊断。跑在模块自己的进程里，不在豆包进程里；打开时经远程配置 ping 一次 |
 | `Diagnostics` | 读心跳 / 执行结果两个诊断文件，解析成设置页能直接用的说法。不依赖 Activity，与 `Log` 一侧共同定义文件格式 |
+| `DiagReceiver` | 诊断接收器：校验令牌后把广播里的心跳 / 执行结果行落进模块 App 的私有目录，并通知设置页刷新 |
 
 `GestureGate` 的判定表（七条规则、`FIRE`/`GATE` 阈值）见 `doc/13-架构.md` §4。
 
@@ -89,7 +91,7 @@ lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截�
    501ms 计时器发的，与引擎是否见过 DOWN 无关；用它清状态会让"先滑过触发线、
    再停住"的手势静默失效（2026-10-26 复审发现并修掉）。
 2. **补发必须整段，不能压平成 DOWN+UP。** 压平后引擎只能判成轻点，**上滑输符号会失效**——这是 `v1.0.0` 修掉的回退项，细节见 `doc/05-历史修复记录.md` 第 4 节。救回上滑的是**顺序与坐标**，不是时间戳：1.5.6 的 JNI 桥丢弃 Java 传的时间、改用现场 `gettimeofday`，见 `doc/07` §1.3.1。
-3. **反射调用 `nativeTouch` 会再次进入钩子。** 必须用 `ThreadLocal REPLAYING` 放行，否则补发的 DOWN 被自己再扣一次，死循环。
+3. **补发走 `Invoker.Type.ORIGIN`，不经过钩子链。** libxposed 的 `Invoker` 直接调到原方法（LSPosed 里是 `invokeOriginalMethod`），不需要 legacy 版的 `ThreadLocal REPLAYING` 重入标记，也不受其他模块钩子的影响。
 
 ## 健康护栏
 
@@ -104,25 +106,39 @@ lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截�
 
 | 信号 | 谁写 | 说明 |
 |---|---|---|
-| 心跳 `hooked=` | `XposedEntry` 装配之后，值来自 `SlideHook.HOOKED` | `nativeTouch` 找到并 hook 成功没有 |
-| 心跳 `svc=` | 同上，值来自 `SlideHook.install()` 的返回值 | 动作通道（`ImeService` 构造钩子）接上没有 |
+| 心跳 `hooked=` | `SlideHook.maybeHeartbeat`（`ImeService` 创建时，首次按键兜底），值来自 `SlideHook.HOOKED` | `nativeTouch` 找到并 hook 成功没有 |
+| 心跳 `svc=` | 同上，值来自 `SlideHook.SERVICE_READY`（`install()` 的返回值） | 动作通道（`ImeService` 构造钩子）接上没有 |
 | `fire.log` `result=` | 每次快捷键执行后由 `Log.fire()` 写 | `ok` / `nochannel` / `noresid` / `exception` / `editor` |
 
 设置页只对**模块侧坏了**的三种结果报警（`nochannel` 找不到输入连接、`noresid` 动作名查不到
 资源 id、`exception` 抛异常）。`editor`（没选区时复制、空撤销栈时撤销）是编辑器自己拒绝，
 日常就会发生，**不报警**——拿它当故障和拿版本号当判据是同一个错误。
 
-**心跳必须写在装配之后。** 写在前面的话，豆包改了钩子目标也会记成"已注入"，
-护栏自己失效。`XposedEntry` 里因此把心跳挪到了 `SlideHook.install()` 之后，
-异常路径单独写一条 `hooked=false svc=false`。改了装配顺序时记得同步这条。
+**两条通道怎么走。** libxposed 的远程配置在注入侧**只读**，没有"注入进程 → 模块 App"的写通道
+（legacy 的共享目录 + 0666 文件已随 API 82 退役）。所以：
+
+- 配置（设置页 → 注入进程）：模块 App 通过 `XposedService.getRemotePreferences("settings")` 写，
+  注入进程 `getRemotePreferences` 只读，变更由框架转发；
+- 诊断（注入进程 → 设置页）：`Log.heartbeat()` / `Log.fire()` 发**显式组件广播**给
+  `DiagReceiver`，extra 带远程配置中的一次性令牌 `diag_token`，接收端拿本地 prefs 里的副本
+  校验后落盘到模块 App 私有目录；
+- 查询（设置页 → 注入进程 → 设置页）：MIUI 会拦"目标 App 没在运行"的跨应用广播
+  （`dumpsys activity broadcasts` 里是 `SKIPPED … Security_WakePath Restrict`），所以设置页
+  打开时往远程配置写 `diag_ping`；注入进程的监听器（`Log.attachPrefs`）看到就当场回报一次。
+
+**心跳读的是装配之后的状态。** `HOOKED` / `SERVICE_READY` 在 `SlideHook.install()` 里定下来，
+`Log.attachPrefs()` 挂在 `XposedEntry` 装配之后；装配整段抛异常就没有钩子也没有心跳行，
+设置页显示"无记录"，不会误报"已注入"。改了装配顺序时记得同步这条。
 
 升级豆包后的第一件事：看设置页顶部那句话。它只在这四件事之一成立时才转成提示：
 没注入、钩子没挂上、动作通道没接上、上一次快捷键在模块侧失败。
 
 ## 硬约束
 
-- **只用 legacy Xposed API 82**：`XposedBridge.hookMethod/hookAllConstructors`、`XposedHelpers.*`、`param.setResult(null)`。libxposed 现代 API 按设计**不提供 `XposedHelpers`**，迁移不是换依赖那么简单（见 `ACCEPTANCE.md` 开放问题）。
-- **`app/libs/xposed-api-82.jar` 只能 `compileOnly`。** 运行时实现由 LSPosed 提供；打进 APK 会冲突。
+- **只用 libxposed API 102**：`XposedModule`（`onModuleLoaded` / `onPackageReady`）、`XposedInterface.hook(Executable).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(Hooker)`、`Chain.getArg/proceed`、`getInvoker(Method)`（`Invoker.Type.ORIGIN`）、`log()`、`getRemotePreferences(group)`。legacy 的 `XposedBridge` / `XposedHelpers` 已不用（API 82 被 LSPosed 标 legacy，迁移记录见 `ACCEPTANCE.md` 第 57 项）。
+- **`io.github.libxposed:api:102.0.0` 只能 `compileOnly`，`io.github.libxposed:service:102.0.0` 才 `implementation`。** 前者运行时由 LSPosed 提供，打进 APK 会冲突；后者是设置页与框架通信的接口（经 `XposedProvider` 转发），必须进包。
+- **模块元数据放 `app/src/main/resources/META-INF/xposed/`**（`module.prop` + `java_init.list` + `scope.list`），由 `packaging.resources.merges` 原样放进 APK 根目录；`excludes += "**"` 让其余 Java resources 不进包。
+- **远程配置在注入侧只读。** 设置页 → 注入进程走远程配置；反向只能 `DiagReceiver` 显式广播 + 令牌（见「健康护栏」）。
 - **绝不调用 `KeyboardJni` 的静态入口。** 没有实例时那样调会把输入法进程打挂（实测发生过）。只能拿实例、调实例方法，且每次按下重读类型、不缓存。
 - **输入法是最不能崩的组件。** 任何异常都 `catch` 住并把事件交回引擎；宁可少一个快捷键，也不要让用户没有键盘。`BoardGuard` / `SlideHook` 的失败路径都遵守这条。
 - 手势状态是全局单例：键盘单实例、触摸事件在 UI 线程串行到达。**多指要单独处理**：第二根手指按下时引擎发的是 `action=5`（不是又一个 0），`handle` 在多指事件里是同一个值，`MOVE` 也不带指针下标——第二根手指落下之后，任何一条坐标都可能属于另一根手指。所以见到 `action=5` 就把这次手势标记为多指，放弃快捷键判定、只做补发。去掉这条限制时，A + C 两指实测误触发过一次 `selectAll`（`doc/05-历史修复记录.md` 第 5 节）。

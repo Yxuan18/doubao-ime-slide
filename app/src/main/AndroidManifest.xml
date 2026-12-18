@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    LSPosed 模块清单。主体是一段注入代码：LSPosed 从 meta-data 认出模块，
-    从 assets/xposed_init 找到入口类。唯一的 Activity 是设置页（见文件末尾）。
+    libxposed 模块清单。LSPosed 从 APK 里的 META-INF/xposed/module.prop 认出模块，
+    从 META-INF/xposed/java_init.list 找到入口类，作用域来自 scope.list（staticScope）。
+
+    导出组件（见 ACCEPTANCE「导出面」一栏）：
+      - SettingsActivity：桌面入口（设置页）
+      - XposedProvider：合并自 io.github.libxposed:service，框架用它转发服务 binder
+      - DiagReceiver：诊断接收端，只收显式组件广播，发送方凭远程配置里的令牌校验，见该类注释
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- targetSdk 30+ 的包可见性：不加这一段，设置页会显示"豆包输入法 未安装"。 -->
     <queries>
@@ -15,31 +21,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher">
 
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-
-        <meta-data
-            android:name="xposeddescription"
-            android:value="豆包输入法：按住 26 键字母后下滑，执行快捷键。下滑 C 复制、V 粘贴、X 剪切、A 全选、Z 撤销。轻点仍然是正常打字。" />
-
-        <meta-data
-            android:name="xposedminversion"
-            android:value="82" />
-
-        <!-- 让 LSPosed 把本模块的 SharedPreferences 置为作用域都读得到。
-             没有这一行，豆包进程连文件都看不见（spike 基线：存在=false）。 -->
-        <meta-data
-            android:name="xposedsharedprefs"
-            android:value="true" />
-
-        <!-- 推荐作用域；最终以 LSPosed 里手动勾选为准 -->
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposedscope" />
-
         <!-- 设置页：装完 APK 后从桌面图标打开。它跑在模块自己的进程里，
-             写普通 SharedPreferences，由 LSPosed 重定向到与作用域共享的路径。 -->
+             通过 libxposed service 读写框架的远程配置（见 Config）。 -->
         <activity
             android:name=".SettingsActivity"
             android:exported="true"
@@ -50,6 +33,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 诊断接收端：输入法进程（libxposed 远程通道在注入侧只读）把心跳与
+             快捷键执行结果报回来。只收显式组件广播，发送方凭远程配置里的令牌校验，见 DiagReceiver。 -->
+        <receiver
+            android:name=".DiagReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver" />
 
     </application>
 

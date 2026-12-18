@@ -8,12 +8,12 @@ import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.inputmethod.InputConnection;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-
-import de.robv.android.xposed.XposedHelpers;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 快捷键动作层。
@@ -80,10 +80,49 @@ final class Actions {
         SERVICES.remove(0);
     }
 
+    /** 已解析的 {@code getCurrentInputConnection}，按 ImeService 实现类缓存。 */
+    private static final Map<Class<?>, Method> GET_IC = new ConcurrentHashMap<Class<?>, Method>();
+
+    /**
+     * 反射调 {@code getCurrentInputConnection()}（替代 legacy 的 {@code XposedHelpers.callMethod}）。
+     *
+     * <p>方法声明在哪一层类上不确定（随豆包实现类变化），所以先按 public 找、再沿父类链找；
+     * 找到的 Method 按运行时类缓存，不在每次手势里重复查。
+     */
+    private static Object getCurrentInputConnection(Object service) throws Exception {
+        Method m = GET_IC.get(service.getClass());
+        if (m == null) {
+            m = findMethod(service.getClass(), "getCurrentInputConnection");
+            if (m == null) {
+                throw new NoSuchMethodException(service.getClass().getName()
+                        + ".getCurrentInputConnection");
+            }
+            GET_IC.put(service.getClass(), m);
+        }
+        return m.invoke(service);
+    }
+
+    private static Method findMethod(Class<?> cls, String name) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                try {
+                    m.setAccessible(true);
+                } catch (Throwable t) {
+                    // 设不成也继续：多数情况下它本来就是 public，按现有访问级别调。
+                    Log.once("accessible-" + name, name + " 无法设为可访问，按现有访问级别调用：" + t);
+                }
+                return m;
+            } catch (NoSuchMethodException e) {
+                // 这一层没有，继续往父类找（找不到由调用方统一报）。
+            }
+        }
+        return null;
+    }
+
     private static boolean hasConnection(Object service) {
         try {
-            return XposedHelpers.callMethod(service, "getCurrentInputConnection")
-                    instanceof InputConnection;
+            return getCurrentInputConnection(service) instanceof InputConnection;
         } catch (Throwable t) {
             // 探测失败就当它没连接、可以淘汰；但要留痕，否则某个实例每次都抛异常时
             // 表现是"它被静默淘汰了"，而日志里查不到原因。
@@ -101,7 +140,7 @@ final class Actions {
         for (int i = snapshot.size() - 1; i >= 0; i--) {
             Object service = snapshot.get(i);
             try {
-                Object candidate = XposedHelpers.callMethod(service, "getCurrentInputConnection");
+                Object candidate = getCurrentInputConnection(service);
                 if (candidate instanceof InputConnection) {
                     return (InputConnection) candidate;
                 }
@@ -116,7 +155,7 @@ final class Actions {
         return null;
     }
 
-    private static Context contextOf() {
+    static Context contextOf() {
         List<Object> snapshot;
         synchronized (SERVICES) {
             snapshot = new ArrayList<Object>(SERVICES);

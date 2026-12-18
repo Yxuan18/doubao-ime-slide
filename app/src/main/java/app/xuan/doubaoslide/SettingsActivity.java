@@ -15,8 +15,10 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
-import java.io.File;
-import java.lang.reflect.Field;
+import java.util.concurrent.CopyOnWriteArraySet;
+
+import io.github.libxposed.service.XposedService;
+import io.github.libxposed.service.XposedServiceHelper;
 
 /**
  * 设置页：一个运行时开关 + 一屏诊断。
@@ -29,16 +31,108 @@ import java.lang.reflect.Field;
  * 规则线只画在"换了一件事说"的地方，不逐行画。等宽字体只给需要字符对齐的数据
  * （路径、pid、时间），版本号和大白话用系统字族。
  *
- * <p>这个 Activity 跑在**模块自己的进程**里，不在豆包进程里。它写的是普通
- * {@code SharedPreferences}，由 LSPosed 重定向到与作用域共享的路径——见 {@link Config}。
+ * <p>这个 Activity 跑在**模块自己的进程**里，不在豆包进程里。设置写的是框架的
+ * 远程配置（{@link XposedService#getRemotePreferences(String)}，libxposed API 102），
+ * 由 LSPosed 转发给输入法进程；诊断文件由 {@link DiagReceiver} 落进本进程私有目录。
+ * 打开本页时会经远程配置 ping 一次，让输入法进程当场回报当前状态（见 {@link #requestStatus}）。
  */
 public class SettingsActivity extends Activity {
 
-
-    /** 本 Activity 跑在模块自己的进程里，没有 XposedBridge，所以用系统日志。 */
+    /** 本 Activity 跑在模块自己的进程里、不是注入进程，没有 libxposed 日志出口，用系统日志。 */
     private static final String TAG = "DoubaoSlideSettings";
 
-    private SharedPreferences prefs;
+    // ------------------------------------------------------------------ 框架服务
+
+    /** LSPosed 服务；未绑定或已断开时为 null。 */
+    private static volatile XposedService sService;
+
+    /** 远程配置（null = 还没取到 / 服务未连接 / 框架不支持）。 */
+    private static volatile SharedPreferences sRemotePrefs;
+
+    private static boolean sServiceListenerRegistered;
+
+    /** 当前存活的设置页（一般只有一个）；服务状态变化时逐个通知。 */
+    private static final CopyOnWriteArraySet<SettingsActivity> sWatchers =
+            new CopyOnWriteArraySet<SettingsActivity>();
+
+    /**
+     * 注册 LSPosed 服务监听（每个进程只注册一次）。
+     *
+     * <p>LSPosed 在模块 App 进程启动时会经 {@code XposedProvider} 把服务 binder 送进来，
+     * 可能早于也可能晚于这里注册：早到的那份由 {@code XposedServiceHelper} 缓存在内部，
+     * {@code registerListener} 会立刻回放。
+     */
+    private static void registerServiceListenerOnce() {
+        synchronized (SettingsActivity.class) {
+            if (sServiceListenerRegistered) {
+                return;
+            }
+            sServiceListenerRegistered = true;
+            XposedServiceHelper.registerListener(new XposedServiceHelper.OnServiceListener() {
+                @Override
+                public void onServiceBind(XposedService service) {
+                    synchronized (SettingsActivity.class) {
+                        sService = service;
+                        sRemotePrefs = null;
+                    }
+                    notifyServiceChanged();
+                }
+
+                @Override
+                public void onServiceDied(XposedService service) {
+                    synchronized (SettingsActivity.class) {
+                        if (sService == service) {
+                            sService = null;
+                            sRemotePrefs = null;
+                        }
+                    }
+                    notifyServiceChanged();
+                }
+            });
+        }
+    }
+
+    private static void notifyServiceChanged() {
+        for (final SettingsActivity activity : sWatchers) {
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    activity.onServiceChanged();
+                }
+            });
+        }
+    }
+
+    /** 远程配置；服务未连接 / 框架不支持时返回 null。 */
+    private static SharedPreferences remotePrefs() {
+        XposedService service = sService;
+        if (service == null) {
+            return null;
+        }
+        SharedPreferences p = sRemotePrefs;
+        if (p != null) {
+            return p;
+        }
+        synchronized (SettingsActivity.class) {
+            if (sRemotePrefs != null) {
+                return sRemotePrefs;
+            }
+            try {
+                if ((service.getFrameworkProperties() & XposedService.PROP_CAP_REMOTE) == 0) {
+                    android.util.Log.w(TAG, "框架不支持远程配置（PROP_CAP_REMOTE 缺失）");
+                    return null;
+                }
+                p = service.getRemotePreferences(Config.PREFS);
+                sRemotePrefs = p;
+                return p;
+            } catch (Throwable t) {
+                android.util.Log.w(TAG, "取远程配置失败：" + t);
+                return null;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 界面
 
     private int colorAccent;
     private int colorPrimary;
@@ -55,19 +149,90 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        registerServiceListenerOnce();
         resolveThemeColors();
-        prefs = getSharedPreferences(Config.PREFS, MODE_PRIVATE);
         setContentView(buildUi());
-        ensureSharedFiles();
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
+    protected void onStart() {
+        super.onStart();
+        sWatchers.add(this);
+        // 诊断广播到达时立刻重读（DiagReceiver 与这里同进程）；只在页面可见时挂。
+        DiagReceiver.setListener(new Runnable() {
+            @Override
+            public void run() {
+                refreshDiagnostics();
+            }
+        });
+        onServiceChanged();
+    }
+
+    @Override
+    protected void onStop() {
+        DiagReceiver.setListener(null);
+        sWatchers.remove(this);
+        super.onStop();
+    }
+
+    /** 服务状态或设置值变化后，把开关和诊断区一起刷新。 */
+    private void onServiceChanged() {
+        if (debugSwitch == null) {
+            return;
+        }
+        SharedPreferences p = remotePrefs();
         binding = true;
-        debugSwitch.setChecked(prefs.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG));
+        debugSwitch.setEnabled(p != null);
+        debugSwitch.setChecked(p != null
+                ? p.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG)
+                : Config.DEFAULT_DEBUG);
         binding = false;
         refreshDiagnostics();
+        // 刚打开页面 / 服务刚连上：向注入进程要一次最新状态。
+        if (p != null) {
+            requestStatus(p);
+        }
+    }
+
+    // ------------------------------------------------------------------ 诊断查询
+
+    /**
+     * 诊断令牌：存在本 App 私有目录里，发给注入进程随广播带回（见 {@link DiagReceiver}）。
+     * 第一次打开设置页时生成。
+     */
+    private String ensureDiagToken() {
+        SharedPreferences local = getSharedPreferences(Config.PREFS, MODE_PRIVATE);
+        String token = local.getString(Config.KEY_DIAG_TOKEN, null);
+        if (token == null) {
+            token = java.util.UUID.randomUUID().toString();
+            local.edit().putString(Config.KEY_DIAG_TOKEN, token).apply();
+        }
+        return token;
+    }
+
+    /**
+     * 让注入进程立刻回报一次当前状态。
+     *
+     * <p>为什么不让注入进程自己推送：HyperOS 上目标 App 没在运行时，显式广播会被
+     * {@code Security_WakePath Restrict} 静默跳过（dumpsys 里可见），只有本页进程活着
+     * 才收得到。所以由本页写远程配置的 {@link Config#KEY_DIAG_PING}，框架转发给注入进程，
+     * 注入进程再广播回来——那一刻本进程正活着，能送达。
+     */
+    private void requestStatus(SharedPreferences p) {
+        try {
+            String token = ensureDiagToken();
+            SharedPreferences.Editor e = p.edit()
+                    .putLong(Config.KEY_DIAG_PING, System.currentTimeMillis());
+            if (!token.equals(p.getString(Config.KEY_DIAG_TOKEN, null))) {
+                // 注入进程的远程配置里还没有令牌：和 ping 同一次提交带过去。
+                e.putString(Config.KEY_DIAG_TOKEN, token);
+            }
+            if (!e.commit()) {
+                android.util.Log.w(TAG, "发送状态查询失败（框架服务不可达）");
+            }
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "发送状态查询异常：" + t);
+        }
     }
 
     // ------------------------------------------------------------------ 主题
@@ -131,8 +296,8 @@ public class SettingsActivity extends Activity {
 
         root.addView(hairline(), hairlineParams(dp(22), 0));
         TextView note = text(
-                "这些值由输入法进程写进共享目录，仅供排障。"
-                        + "「配置文件」显示“读不到”时，设置写进去了、键盘读不出来。",
+                "这些值由输入法进程上报，打开本页时会主动查询一次，仅供排障。设置经 LSPosed 的"
+                        + "远程配置下发给输入法进程；「设置通道」显示未连接时，开关改了传不过去。",
                 12, colorSecondary);
         note.setLineSpacing(dp(3), 1f);
         root.addView(note, paramsTop(dp(12)));
@@ -174,7 +339,11 @@ public class SettingsActivity extends Activity {
         debugSwitch.setThumbTintList(new android.content.res.ColorStateList(
                 new int[][]{{android.R.attr.state_checked}, {}},
                 new int[]{0xFFFFFFFF, 0xFFFFFFFF}));
-        debugSwitch.setChecked(prefs.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG));
+        SharedPreferences p = remotePrefs();
+        debugSwitch.setChecked(p != null
+                ? p.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG)
+                : Config.DEFAULT_DEBUG);
+        debugSwitch.setEnabled(p != null);
         debugSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton button, boolean checked) {
@@ -193,7 +362,9 @@ public class SettingsActivity extends Activity {
         row.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                debugSwitch.toggle();
+                if (debugSwitch.isEnabled()) {
+                    debugSwitch.toggle();
+                }
             }
         });
         return row;
@@ -238,89 +409,36 @@ public class SettingsActivity extends Activity {
     // ------------------------------------------------------------------ 写入
 
     private void apply(boolean value) {
-        prefs.edit().putBoolean(Config.KEY_DEBUG, value).commit();   // 同步落盘，紧接着要改权限
-        makeSharedFilesReadable();
-        refreshDiagnostics();
-    }
-
-    /**
-     * 把配置文件与心跳文件置成目标进程能访问的权限。
-     *
-     * <p>这一步不能省：LSPosed 只负责把路径共享出来，文件本身仍是 0660（模块自己的 UID），
-     * 豆包进程读不到（spike 实测：可读=false）。每次 {@code commit()} 会重写文件、
-     * 权限回到 0660，所以要在**每次写入之后**都调一次。
-     */
-    private void makeSharedFilesReadable() {
-        File f = prefsFile();
-        if (f == null) {
+        SharedPreferences p = remotePrefs();
+        if (p == null) {
+            // 没有设置通道：把开关拨回去，不要把用户的选择悄悄吞掉。
+            onServiceChanged();
             return;
         }
-        f.setReadable(true, false);                     // 0644：让豆包进程能读
-        // 两个诊断文件都得预建成 0666：共享目录是 0755，输入法进程（另一个 UID）
-        // 建不了新文件，只能往已存在的文件里追加。
-        ensureShared(f.getParentFile(), Config.HEARTBEAT, "心跳");
-        ensureShared(f.getParentFile(), Config.FIRE, "执行结果");
-    }
-
-    private void ensureShared(File dir, String name, String what) {
-        File file = new File(dir, name);
-        if (!file.exists()) {
-            try {
-                file.createNewFile();
-            } catch (Throwable t) {
-                // 建不出来时下面的 setX 也会失败，诊断区会把状态显示出来；这里留一行记录。
-                android.util.Log.w(TAG, "创建" + what + "文件失败：" + t);
-            }
-        }
-        file.setReadable(true, false);
-        file.setWritable(true, false);                  // 0666：豆包进程要往里追加
-    }
-
-    /** 首屏就把心跳文件准备好，否则注入进程没有可写的目标。 */
-    private void ensureSharedFiles() {
-        if (prefsFile() != null) {
-            makeSharedFilesReadable();
-        }
-    }
-
-    /**
-     * 取 prefs 对应的文件。
-     *
-     * <p>不能自己拼路径：LSPosed 会把 prefs 重定向到
-     * {@code /data/misc/apexdata/…/prefs/<pkg>/}，那个 id 只有框架知道。
-     * {@code SharedPreferencesImpl.mFile} 是唯一拿到真实路径的办法。
-     */
-    private File prefsFile() {
         try {
-            // 必须是实例的类（SharedPreferencesImpl），接口上没有 mFile。
-            Field f = prefs.getClass().getDeclaredField("mFile");
-            f.setAccessible(true);
-            Object v = f.get(prefs);
-            if (v instanceof File) {
-                return (File) v;
+            // commit 而不是 apply：框架服务要立刻收到更新，紧接着还要按新值刷新本页。
+            boolean ok = p.edit().putBoolean(Config.KEY_DEBUG, value).commit();
+            if (!ok) {
+                android.util.Log.w(TAG, "写远程配置失败（框架服务不可达）");
             }
         } catch (Throwable t) {
-            // 反射被限制时退到常规路径。走这条说明 LSPosed 大概率没重定向，
-            // 写进去的设置输入法读不到——诊断区会显示成"读不到"。
-            android.util.Log.w(TAG, "取 prefs 真实路径失败，退回常规路径：" + t);
+            android.util.Log.w(TAG, "写远程配置异常：" + t);
         }
-        return new File(getDataDir(), "shared_prefs/" + Config.PREFS + ".xml");
+        refreshDiagnostics();
     }
 
     // ------------------------------------------------------------------ 诊断
 
     private void refreshDiagnostics() {
-        if (detailRows == null) {
+        if (detailRows == null || statusView == null) {
             return;
         }
         detailRows.removeAllViews();
 
-        File f = prefsFile();
-        boolean stored = prefs.contains(Config.KEY_DEBUG);
-        boolean value = prefs.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG);
-        Diagnostics.Snapshot hb = Diagnostics.read(f);
+        SharedPreferences p = remotePrefs();
+        Diagnostics.Snapshot hb = Diagnostics.read(getFilesDir());
 
-        statusView.setText(statusSentence(hb));
+        statusView.setText(statusSentence(hb, p != null));
         // 没注入时这句要弱下来，别让人以为出现了错误；注入成功才是正文色。
         statusView.setTextColor(hb.found ? colorPrimary : colorSecondary);
 
@@ -328,10 +446,18 @@ public class SettingsActivity extends Activity {
         addRow("模块", self == null ? "读取失败" : self, false);
         String ime = versionOf(Diagnostics.IME_PKG);
         addRow("豆包输入法", ime == null ? "未安装或读取失败" : ime, false);
-        addRow("当前值", stored ? (value ? "开，已保存" : "关，已保存")
-                : "还没写入过，用的是默认值", false);
+        String current;
+        if (p == null) {
+            current = sService != null ? "远程配置不可用" : "设置通道未连接";
+        } else if (p.contains(Config.KEY_DEBUG)) {
+            current = p.getBoolean(Config.KEY_DEBUG, Config.DEFAULT_DEBUG)
+                    ? "开，已保存" : "关，已保存";
+        } else {
+            current = "还没写入过，用的是默认值";
+        }
+        addRow("当前值", current, false);
         addRow("最近快捷键", hb.fireText == null ? "还没有执行过" : hb.fireText, true);
-        addRow("配置文件", configState(f), true);
+        addRow("设置通道", channelState(p), true);
         addRow("键盘进程", hb.detail, true);
     }
 
@@ -346,15 +472,15 @@ public class SettingsActivity extends Activity {
      * 没注入要去 LSPosed 里开；钩子没挂上说明豆包改了钩子目标；
      * 动作通道没接上说明 ImeService 变了；执行失败说明调用链断了。
      */
-    private String statusSentence(Diagnostics.Snapshot hb) {
+    private String statusSentence(Diagnostics.Snapshot hb, boolean settingsReady) {
         if (!hb.found) {
             return "还没有记录到模块注入键盘进程。在 LSPosed 里启用本模块、"
                     + "作用域勾上「豆包输入法」，然后重启一次输入法。";
         }
         StringBuilder sb = new StringBuilder();
         sb.append("模块已注入键盘进程，最后一次是 ").append(hb.ageText).append("。");
-        if (!hb.configReadable) {
-            sb.append("\n但配置文件读不到——开关改了也传不过去。");
+        if (!settingsReady) {
+            sb.append("\n但设置通道未连接——开关改了也传不过去。");
         }
         // 钩子没挂上：进程在、手势不在，而"注入成功"这句话会把人往错的方向引。
         if (hb.hookedKnown && !hb.hooked) {
@@ -382,12 +508,20 @@ public class SettingsActivity extends Activity {
                 || "exception".equals(result);
     }
 
-    private String configState(File f) {
-        if (f == null) {
-            return "未知";
+    /** 设置通道的状态行：服务连没连上、框架支不支持远程配置。 */
+    private String channelState(SharedPreferences p) {
+        XposedService service = sService;
+        if (service == null) {
+            return "未连接 LSPosed 服务（在 LSPosed 里启用本模块后重开此页）";
         }
-        String state = !f.exists() ? "尚未写入，当前用默认值" : (f.canRead() ? "可读" : "读不到");
-        return f.getAbsolutePath() + "\n" + state;
+        if (p == null) {
+            return "已连接，但框架不支持远程配置";
+        }
+        try {
+            return "已连接 LSPosed 服务（API " + service.getApiVersion() + "）";
+        } catch (Throwable t) {
+            return "已连接 LSPosed 服务（读取版本失败：" + t + "）";
+        }
     }
 
     private void addRow(String label, String value, boolean mono) {

@@ -14,7 +14,7 @@
 
 ## 前置条件
 
-- 已 root，已装 LSPosed（本项目在 LSPosed 2.2.0-it 上验收，Android 16 / API 36）
+- 已 root，已装 LSPosed（本项目在 LSPosed 2.2.2 上验收，Android 16 / API 36；模块走 libxposed API 102）
 - 豆包输入法 `com.bytedance.android.doubaoime`（验收版本 1.5.3 / 1.5.6 / 1.5.11）
 
 ## 安装
@@ -91,15 +91,17 @@ private static final float BOTTOM_FRAC = 3.75f / 909f;    // 底部内边距
 装完 APK 后桌面上会多一个「豆包下滑快捷键」图标，点开就是设置页：
 
 - **详细日志（DEBUG）**：拨一下即可。**下一次按键就生效，不用重启输入法**，也不用重新打包。
-- **诊断信息**：模块与豆包输入法的版本、当前配置值、配置文件路径、键盘进程最近一次被注入的
-  时间、最近一次快捷键的执行结果。模块没生效时先看这一屏——「键盘进程」一直是空的，
-  说明模块没注入到豆包，问题在 LSPosed 那边，不在这几个开关上。
+- **诊断信息**：模块与豆包输入法的版本、当前配置值、键盘进程最近一次上报的时间（pid 与
+  `hooked=` / `svc=`）、最近一次快捷键的执行结果。模块没生效时先看这一屏——「键盘进程」
+  一直是空的，说明模块没注入到豆包，问题在 LSPosed 那边，不在这几个开关上。打开这一页时
+  会主动向输入法进程查询一次，输入法进程活着时几秒内数字就会刷新。
 - **顶部那句话就是结论**：只在这四种情况转成提示——没注入、钩子没挂上、动作通道没接上、
   上一次快捷键在模块侧失败。没选区时复制、空撤销栈时撤销这类"编辑器自己拒绝"不算故障，
   不会提示。
 
-配置存在模块 App 的 `SharedPreferences` 里，由 LSPosed 重定向到一个输入法进程读得到的
-共享目录。配置读不到时会回落到代码里的默认值（`Config.DEFAULT_DEBUG`），键盘不会因此变哑。
+配置存在 LSPosed 的远程配置（group `settings`）里，由框架转发给输入法进程（注入侧只读）。
+心跳与快捷键执行结果由输入法进程发一次性令牌校验的显式广播报回模块 App，落在模块 App 的
+私有目录。配置读不到时会回落到代码里的默认值（`Config.DEFAULT_DEBUG`），键盘不会因此变哑。
 
 ## 排障日志
 
@@ -154,17 +156,18 @@ performContextMenuAction(copy, 16908321) = true
 
 ```
 app/src/main/java/app/xuan/doubaoslide/
-  XposedEntry.java    入口，按包名注入，跨 ClassLoader 去重
-  SlideHook.java      反射调用 nativeTouch、扣事件、整段补发
+  XposedEntry.java    入口（XposedModule），按包名注入，跨 ClassLoader 去重
+  SlideHook.java      hook nativeTouch、扣事件、整段补发（Invoker.Type.ORIGIN）
   HookSignature.java  钩子签名契约：认 5/6/7 参三种，JVM 可测
   GestureGate.java    纯判定状态机（FIRE / DEAD / REPLAY …），JVM 可测
   Geometry.java       26 键几何模型，JVM 可测
   Actions.java        动作层：InputConnection + 剪贴板兜底
   BoardGuard.java     棋盘守卫：只在 kPinyin26 / kEnglish26 上武装
-  Log.java            日志与两个诊断文件的写侧
-  Config.java         存储契约：prefs 名、键名、默认值
+  Log.java            日志出口与诊断上报（远程配置读、令牌广播）
+  Config.java         存储契约：远程配置键名、默认值、诊断广播 extras
   Diagnostics.java    诊断文件的读侧（设置页解析用）
   SettingsActivity.java  设置页，跑在模块自己的进程里
+  DiagReceiver.java   诊断接收端：令牌校验、落盘、通知设置页刷新
 ```
 
 架构分层、调用链与数据流见 [`doc/13-架构.md`](doc/13-架构.md)。
@@ -180,9 +183,9 @@ app/src/main/java/app/xuan/doubaoslide/
 ./gradlew :app:testDebugUnitTest
 ```
 
-手势闸门、动作层、棋盘守卫绑在 Android 与 Xposed 反射上，只能真机验收。
+手势闸门、动作层、棋盘守卫绑在 Android 与 libxposed 钩子上，只能真机验收。
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。`app/libs/xposed-api-82.jar` 是 rovo89 的 Xposed API
-（Apache 2.0），只做编译期依赖，说明见 [app/libs/README.md](app/libs/README.md)。
+MIT，见 [LICENSE](LICENSE)。编译期依赖 `io.github.libxposed:api:102.0.0` 与
+`io.github.libxposed:service:102.0.0`（Apache 2.0）。

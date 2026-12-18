@@ -57,7 +57,7 @@ Java 17；单测只覆盖纯 JVM 的判定与几何，**手势行为没有自动
 
 ## 硬规则（违反即回退）
 
-- 只用 legacy Xposed API 82；`app/libs/xposed-api-82.jar` 必须 `compileOnly`
+- 只用 libxposed API 102；`io.github.libxposed:api:102.0.0` 必须 `compileOnly`，`service:102.0.0` 才 `implementation`
 - 绝不调用 `KeyboardJni` 的静态入口（没有实例时那样调会打挂输入法进程）
 - 输入法是最不能崩的组件：异常一律吞掉，并把触摸事件交回引擎
 - 不写空 `catch`；日志里不放密码 / token / 授权码

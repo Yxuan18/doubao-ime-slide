@@ -35,6 +35,12 @@
 | 配置缺失回落 | 配置文件不存在或读不到时用 `Config.DEFAULT_DEBUG`，且输入法不崩、只打一条 `W` | 失败方向必须是"安静"，不是"崩" |
 | 写入后可读 | 设置页每次 `commit()` 之后把文件置为世界可读；不置时豆包进程读不到（spike 已证 0660 时 `可读=false`） | 跨 UID 读取的唯一障碍 |
 | 导出面不变 | 模块的导出组件只有设置页那一个 Activity，没有新增 provider / receiver / service | 不为一个日志开关换进新的攻击面 |
+| 迁移到 libxposed API 102 | 53 项单测绿；四个豆包进程 `hooked=true svc=true`；设置页能显示实时状态并读写 DEBUG；用户真机手势可用 | 开放问题 1 |
+| 诊断通道有校验 | 只有带正确令牌的显式广播才落盘；广播被 MIUI 链式唤醒拦截时由设置页 ping 触发回报 | 替代世界的 0666 共享文件 |
+
+> 「写入后可读」（第 36 项）与「导出面不变」（第 37 项）随 1.2.0 迁移到 libxposed API 102 变更：
+> 远程配置替代共享文件；导出组件变为 `SettingsActivity` + `XposedProvider`（框架服务 binder）+
+> `DiagReceiver`（令牌校验），实测见第 57、58 项。
 
 ## 二、环境
 
@@ -43,8 +49,8 @@
 | 设备 | Xiaomi 23116PN5BC（小米 14 Pro） |
 | 系统 | Android 16 / API 36 |
 | 豆包输入法 | `com.bytedance.android.doubaoime`。第 1–53 项在 1.5.3（versionCode 100503006）上测；第 54 项在 1.5.6（versionCode 100506010）上测；第 56 项在 1.5.11（versionCode 100511006）上测 |
-| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测；第 54 项在 1.1.1（versionCode 5）上测；第 56 项在 1.1.1（versionCode 5，含 7 参兼容改动）上测 |
-| LSPosed | 2.2.0-it（模块在管理器里带 “legacy” 标签） |
+| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测；第 54 项在 1.1.1（versionCode 5）上测；第 56 项在 1.1.1（versionCode 5，含 7 参兼容改动）上测；第 57–58 项在 1.2.0（versionCode 6，libxposed API 102）上测 |
+| LSPosed | 2.2.2 (7954)。第 1–56 项在 2.2.0-it 上测（当时模块带 “legacy” 标签）；第 57–58 项起在 2.2.2 + libxposed API 102 上测 |
 | 键盘视图 | 1080×909，视图顶边在屏幕 y=1401 |
 
 ## 三、结果
@@ -107,6 +113,8 @@
 | 54 | 豆包 1.5.6 签名兼容 | 1.5.6（versionCode 100506010）把 `nativeTouch` 从 5 参 `(JIIIJ)V` 改成 6 参 `(JIIIJJ)V`，末尾多一个延迟追踪 id（`SecureRandom.nextLong() & 0x7fff…`，同一手势的所有事件共用，非 `soft_view` 窗口恒传 0）。旧模块 `findNativeTouch` 返回 null、`hooked=false svc=false`，手势静默失效。改成两种签名都认（`HookSignature`），补发时按目标参数个数传值、第 6 个照抄原事件的值。装机后用户手动验证：轻点、长按、下滑快捷键均恢复正常。**自动矩阵（轻点 / 上滑 / 下滑复制 / 长按归还 / 未映射键对照）跑到一半被打断，未跑完** | 升级前后 modules.log 对照：`找不到 nativeTouch…钩子目标变了` / `模块未完整装配：棋盘守卫=true 手势闸门=false` + 用户手动确认 | A（根因与心跳）/ B（功能恢复为人工确认） |
 | 55 | 1.5.6 延迟埋点链路逆向 | `nativeTouch` 第 6 参是延迟追踪 id：`RegisterNatives` 表项（`libime_ui_android_platform.so`：名字 `0x11ac4c`、签名 `(JIIIJJ)V`、函数 `0x1392e8`）；JNI 桥保存 `x7` 并转发，引擎在 DOWN 写 `[view+0x40]`、UP/POINTER_UP 比对陈旧、POINTER_DOWN 回调 `KeyboardView.onKeyLogicalRelease(J)V`；**所有用途都在埋点内**，按键分发不读它（静态推断，未做真机对照）。同批反汇编还发现**第 5 个参数（Java 时间戳）被桥接层丢弃**，改由 `gettimeofday` 现场取。设置链路：`InputSettings.keyboardConfig`(`d5.k`) 在 `ImeService.onStartInputView` 一次性配置 `m4.e`，慢路径由 `PerformanceConfig.isEnablePrintLog()` 控制 | Ghidra 反汇编 `libime_ui_android_platform.so`（`0x1392e8` / `0x14d858` / `0x11a8ee`）+ dex 反汇编（`ImeService.onStartInputView` / `KeyboardView.onKeyLogicalRelease`） | A（静态） |
 | 56 | 豆包 1.5.11 签名兼容 | 1.5.11（versionCode 100511006）把 `nativeTouch` 从 6 参 `(JIIIJJ)V` 改成 7 参 `(JIIIJJI)V`：末尾多一个 `int`，是 `handleTouchEvent(MotionEvent, int)` 的第 2 个参数一路透传（正常路径传 0；豆包自己的延迟按键回放 `replayHostPinyinTouch` / `mDeferredKey` 才非 0，见 `doc/07` §1.3.1）。旧模块 `hooked=false svc=false`，日志「找不到 nativeTouch 的 5 参或 6 参签名」。`HookSignature` 改成认 5/6/7 参，`SlideHook` 补发时照抄原事件的延迟追踪 id 与 deferred key。单测 53 项绿。装机重启 IME 后主进程与三个子进程 `hooked=true svc=true`、日志「手势闸门就绪」。真机（小米笔记搜索框，视图 1080×909，kbd=2）：轻点 C → `text="c"`；上滑 C 260px → `text="c#"`；下滑 C 150px → `手势 c -> copy ok=true dy=150`，`fire.log` 追加 `copy result=ok`，文本不变；按住 C 1s → `长按归还` + `补发手势…后半段`，松手出 `#`；轻点未映射的 B（648,624）→ 只有 `DOWN … 字母=b`、没有 `扣住`。长按浮层本次只验了日志，未截屏；x=162 落在 ⇧/Z 边界上（引擎判成 ⇧，与模块 Geometry 的 z 不同），已在 adb-device 手册记为边界陷阱 | 升级前后 modules.log：`找不到 nativeTouch…` / `模块未完整装配` → `手势闸门就绪`；heartbeat.log `hooked=true svc=true`；手势：modules.log + `uiautomator dump` 的 `android:id/input` 文本 + fire.log | A |
+| 57 | 迁移到 libxposed API 102 | 依赖换成 `io.github.libxposed:api:102.0.0`（compileOnly）+ `service:102.0.0`（implementation），删掉 `app/libs/xposed-api-82.jar` 与 `assets/xposed_init`，模块元数据改 `META-INF/xposed/{module.prop,java_init.list,scope.list}`（minApi 101 / targetApi 102 / staticScope）。入口改 `XposedModule.onPackageReady`；`BoardGuard` / `SlideHook` / `ImeService` 构造与 `onCreate` 的钩子改 `hook(...).setExceptionMode(PROTECTIVE).intercept(Hooker)`；补发改 `getInvoker(nativeTouch).invoke(Invoker.Type.ORIGIN, …)`，去掉 `ThreadLocal REPLAYING`；`Actions` 仍反射 `getCurrentInputConnection`。设置页经 `XposedService` + `XposedProvider` 读写远程配置；诊断改为令牌校验的显式广播 `DiagReceiver` + 设置页 ping（远程配置在注入侧只读，没有反向写通道）。单测 53 项绿；装机后四个豆包进程日志「注入 … / 棋盘守卫就绪 / 手势闸门就绪」；heartbeat.log 四行 `hooked=true svc=true`；设置页 `uiautomator dump` 显示「已连接 LSPosed 服务（API 102）」、「键盘进程 pid=20662 hooked=true svc=true / 共 4 个进程写过」；拨 DEBUG 关→「关，已保存」、开→「开，已保存」 | 构建 + 单测 + modules.log + heartbeat.log + 设置页 dump | A |
+| 58 | 迁移后手势可用 + 诊断通道实测 | 用户手动测试确认「当前模块功能可以用」。日志侧面：fire.log 追加 `selectAll result=ok`、`copy result=ok`、`paste result=ok`（12-18 21:43），随后设置页 ping 触发的回报里出现「诊断上报 fire：1797601398248 paste result=ok」，heartbeat.log 四进程刷新为 `hooked=true svc=true`。迁移中确认两个平台限制：① MIUI 对目标 App 未运行的跨应用广播报 `SKIPPED … Security_WakePath Restrict`（`dumpsys activity broadcasts`），App 进程活着时 `DELIVERED … reason: remote app`；② `getSentFromUid()` 在发送方未开 `setShareIdentityEnabled` 时返回 -1，故改为远程配置令牌校验。**自动化补发文本校验本次没取到判据**：adb `input tap` 经过模块与绕过模块都没在输入框落字，截屏里键盘区为空白灰底带「显示键盘/隐藏键盘」，原因未查清；迁移后的手势细节仍以第 56 项的自动化记录（1.1.1）为最后一套 | modules.log + fire.log + heartbeat.log + `dumpsys activity broadcasts` + 用户手动确认 | A（注入/通道）/ B（手势为人工确认） |
 
 ## 四、未达标与受限项
 
@@ -155,6 +163,10 @@
 - **配置文件路径会在 UUID 中间换行。** 等宽字体在 12sp 下不按 `/` 断行，截图里路径
   断在 `…-ad1` / `b-4d84-…` 之间。只影响观感：长按全选复制拿到的是完整字符串，
   换行由 TextView 软换行产生，不进入文本。要修得自己写断行点，代价不划算。
+- **API 102 迁移后没有重跑完整的自动化手势矩阵。** 第 2–35 项的自动化记录来自 legacy 版
+  （1.1.1 及更早）；1.2.0 迁移后用户手动确认功能可用（第 58 项），但轻点文本、上滑输符号、
+  长按浮层差分这些细项没有在 1.2.0 上重新取证。另：迁移会话里 adb 注入的轻点没有在输入框里
+  落字，键盘区截屏是空白灰底（带「显示键盘/隐藏键盘」），原因未查清。
 
 ## 五、认账
 
@@ -200,8 +212,8 @@
 
 ## 六、开放问题
 
-1. **Xposed API 82 已被 LSPosed 标为 legacy。** 管理器提示“已弃用，未来版本将移除”。
-   迁移到 libxposed API 102 需要换依赖与钩子模型，尚未做。
+1. ~~**Xposed API 82 已被 LSPosed 标为 legacy。**~~ **已解决（1.2.0，第 57 项）：**
+   迁移到 libxposed API 102，legacy jar 与 `assets/xposed_init` 已移除。
 2. **其他分辨率与键盘皮肤未实测**（等级 B）。比例模型在 1080×909 上逐键对齐。
 3. **上滑只按原生行为补发，不做快捷键。** 上滑位移为负，按现判定走整段补发，
    交给引擎打符号。如果以后想把上滑也映射成快捷键（例如上滑 C 也复制），需要另加方向判定，
@@ -210,7 +222,9 @@
 ## 七、证据位置
 
 - LSPosed 日志：`/data/adb/lspd/log/modules_2026-10-24T13:57:50.725467.log`（第 1–16 项）；
-  `/data/adb/lspd/log/modules_2026-10-26T08:58:25.907758.log`（第 21–25 项，含 `action=5` 的标定行与重构后的手势行）
+  `/data/adb/lspd/log/modules_2026-10-26T08:58:25.907758.log`（第 21–25 项，含 `action=5` 的标定行与重构后的手势行）；
+  `/data/adb/lspd/log/modules_2026-12-15T23:54:05.415779.log`（第 57–58 项，API 102 迁移）
+- 诊断文件（模块 App 私有目录）：`/data/data/app.xuan.doubaoslide/files/heartbeat.log` 与 `fire.log`
 - 截屏：`/tmp/doubao-ime/fp/`（`note4_s.png` 连续轻点、`note6_s.png` 剪切后、`note8_s.png` 粘贴后、
   `num3_s.png` 数字面、`leak_s.png` 残留检查、`final1_s.png` 20 次手势后、`smoke_s.png` 发布包冒烟）。
   第 21 项起不再产生截屏；复现靠日志关键字（`扣住 DOWN` / `补发手势` / `手势 … -> …` /
