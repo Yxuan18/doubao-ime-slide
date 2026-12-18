@@ -15,7 +15,7 @@
 ## 前置条件
 
 - 已 root，已装 LSPosed（本项目在 LSPosed 2.2.0-it 上验收，Android 16 / API 36）
-- 豆包输入法 `com.bytedance.android.doubaoime`（验收版本 1.5.3）
+- 豆包输入法 `com.bytedance.android.doubaoime`（验收版本 1.5.3 / 1.5.6 / 1.5.11）
 
 ## 安装
 
@@ -156,7 +156,7 @@ performContextMenuAction(copy, 16908321) = true
 app/src/main/java/app/xuan/doubaoslide/
   XposedEntry.java    入口，按包名注入，跨 ClassLoader 去重
   SlideHook.java      反射调用 nativeTouch、扣事件、整段补发
-  HookSignature.java  钩子签名契约：认 5 参与 6 参两种，JVM 可测
+  HookSignature.java  钩子签名契约：认 5/6/7 参三种，JVM 可测
   GestureGate.java    纯判定状态机（FIRE / DEAD / REPLAY …），JVM 可测
   Geometry.java       26 键几何模型，JVM 可测
   Actions.java        动作层：InputConnection + 剪贴板兜底

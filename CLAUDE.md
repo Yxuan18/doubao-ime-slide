@@ -65,7 +65,7 @@ lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截�
 | `Geometry` | 比例化键位模型（按视图高度缩放），坐标 → 字母 |
 | `GestureGate` | 纯判定状态机（`PASS`/`CAPTURE`/`FIRE`/`DEAD`/`REPLAY`/`HANDBACK`），不碰反射与 `View`，JVM 可测 |
 | `SlideHook` | 反射调用 `nativeTouch`、扣事件、按判定结论补发；判定本身不在这里 |
-| `HookSignature` | 钩子签名契约：认 `nativeTouch` 的 5 参（≤1.5.3）与 6 参（1.5.6 起）两种；纯 Java，JVM 可测 |
+| `HookSignature` | 钩子签名契约：认 `nativeTouch` 的 5 参（≤1.5.3）、6 参（1.5.6 起）与 7 参（1.5.11 起）三种；纯 Java，JVM 可测 |
 | `Actions` | 动作层：`InputConnection.performContextMenuAction`，copy/paste 有剪贴板兜底 |
 | `Log` | 日志出口：`i` 受 `DEBUG` 控制、`always` 生命周期、`once` 预期内失败只打一次、`e` 异常带堆栈；`refresh()` 每根手指读一次配置，`heartbeat()` 供设置页显示注入状态 |
 | `Config` | 设置项的存储契约（prefs 名、键名、默认值）。模块 App 写、注入进程读，两端必须同名 |
@@ -94,7 +94,8 @@ lane 配置在 `.claude/tdd-guardian/config.json`（门禁默认不自动拦截�
 ## 健康护栏
 
 模块钩的是 `KeyboardView.nativeTouch` 这个**具体签名**：5 参 `(long,int,int,int,long)`
-（豆包 ≤1.5.3）或 6 参（1.5.6 起末尾多一个延迟追踪 id），两种都认（`HookSignature`）。
+（豆包 ≤1.5.3）、6 参（1.5.6 起末尾多一个延迟追踪 id long）或 7 参（1.5.11 起
+末尾再多一个 deferred key int），三种都认（`HookSignature`）。
 豆包再改它，模块就挂不上——而且是**静默**的：进程照常注入，键盘照常能用，只是手势没了。
 用户看到的是"功能坏了"，不是"版本不兼容"。
 

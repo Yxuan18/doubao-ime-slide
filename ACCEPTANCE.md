@@ -42,8 +42,8 @@
 |---|---|
 | 设备 | Xiaomi 23116PN5BC（小米 14 Pro） |
 | 系统 | Android 16 / API 36 |
-| 豆包输入法 | `com.bytedance.android.doubaoime`。第 1–53 项在 1.5.3（versionCode 100503006）上测；第 54 项在 1.5.6（versionCode 100506010）上测 |
-| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测；第 54 项在 1.1.1（versionCode 5）上测 |
+| 豆包输入法 | `com.bytedance.android.doubaoime`。第 1–53 项在 1.5.3（versionCode 100503006）上测；第 54 项在 1.5.6（versionCode 100506010）上测；第 56 项在 1.5.11（versionCode 100511006）上测 |
+| 模块 | `app.xuan.doubaoslide`。第 1–16 项在 1.0.0 上测；第 17–20 项在 1.0.1（versionCode 2）上测；第 21–25 项在「1.0.1 + `GestureGate` 重构」上测；第 26–36 项在 1.0.1 + 后续修复上测；第 37–53 项在 1.1.0（versionCode 3，含设置页）上测；第 54 项在 1.1.1（versionCode 5）上测；第 56 项在 1.1.1（versionCode 5，含 7 参兼容改动）上测 |
 | LSPosed | 2.2.0-it（模块在管理器里带 “legacy” 标签） |
 | 键盘视图 | 1080×909，视图顶边在屏幕 y=1401 |
 
@@ -106,6 +106,7 @@
 | 53 | 代码审查 P0–P2 修复 | 按 `doc/03` 逐条扫过全部 10 个类：P0 空 catch 三处补 `Log.once`/`android.util.Log.w`；P1 `Log.fire` 改为单线程后台写（积压 8 条即丢，不再挡 UI 线程）、四处 `try/finally` 改 try-with-resources；P2 `4096` 提成 `Config.LOG_WINDOW`（写侧读侧共用）、心跳/执行日志解析拆到 `Diagnostics`、`versionOf` 不再用 `"读取失败"` 当返回值。验证：单测 43 项绿；真机下滑后 `fire.log` 仍出现新行（异步写生效）；设置页渲染与重构前一致（`copy → ok, 10-27 22:06`） | 构建 + 真机截屏 | A |
 | 54 | 豆包 1.5.6 签名兼容 | 1.5.6（versionCode 100506010）把 `nativeTouch` 从 5 参 `(JIIIJ)V` 改成 6 参 `(JIIIJJ)V`，末尾多一个延迟追踪 id（`SecureRandom.nextLong() & 0x7fff…`，同一手势的所有事件共用，非 `soft_view` 窗口恒传 0）。旧模块 `findNativeTouch` 返回 null、`hooked=false svc=false`，手势静默失效。改成两种签名都认（`HookSignature`），补发时按目标参数个数传值、第 6 个照抄原事件的值。装机后用户手动验证：轻点、长按、下滑快捷键均恢复正常。**自动矩阵（轻点 / 上滑 / 下滑复制 / 长按归还 / 未映射键对照）跑到一半被打断，未跑完** | 升级前后 modules.log 对照：`找不到 nativeTouch…钩子目标变了` / `模块未完整装配：棋盘守卫=true 手势闸门=false` + 用户手动确认 | A（根因与心跳）/ B（功能恢复为人工确认） |
 | 55 | 1.5.6 延迟埋点链路逆向 | `nativeTouch` 第 6 参是延迟追踪 id：`RegisterNatives` 表项（`libime_ui_android_platform.so`：名字 `0x11ac4c`、签名 `(JIIIJJ)V`、函数 `0x1392e8`）；JNI 桥保存 `x7` 并转发，引擎在 DOWN 写 `[view+0x40]`、UP/POINTER_UP 比对陈旧、POINTER_DOWN 回调 `KeyboardView.onKeyLogicalRelease(J)V`；**所有用途都在埋点内**，按键分发不读它（静态推断，未做真机对照）。同批反汇编还发现**第 5 个参数（Java 时间戳）被桥接层丢弃**，改由 `gettimeofday` 现场取。设置链路：`InputSettings.keyboardConfig`(`d5.k`) 在 `ImeService.onStartInputView` 一次性配置 `m4.e`，慢路径由 `PerformanceConfig.isEnablePrintLog()` 控制 | Ghidra 反汇编 `libime_ui_android_platform.so`（`0x1392e8` / `0x14d858` / `0x11a8ee`）+ dex 反汇编（`ImeService.onStartInputView` / `KeyboardView.onKeyLogicalRelease`） | A（静态） |
+| 56 | 豆包 1.5.11 签名兼容 | 1.5.11（versionCode 100511006）把 `nativeTouch` 从 6 参 `(JIIIJJ)V` 改成 7 参 `(JIIIJJI)V`：末尾多一个 `int`，是 `handleTouchEvent(MotionEvent, int)` 的第 2 个参数一路透传（正常路径传 0；豆包自己的延迟按键回放 `replayHostPinyinTouch` / `mDeferredKey` 才非 0，见 `doc/07` §1.3.1）。旧模块 `hooked=false svc=false`，日志「找不到 nativeTouch 的 5 参或 6 参签名」。`HookSignature` 改成认 5/6/7 参，`SlideHook` 补发时照抄原事件的延迟追踪 id 与 deferred key。单测 53 项绿。装机重启 IME 后主进程与三个子进程 `hooked=true svc=true`、日志「手势闸门就绪」。真机（小米笔记搜索框，视图 1080×909，kbd=2）：轻点 C → `text="c"`；上滑 C 260px → `text="c#"`；下滑 C 150px → `手势 c -> copy ok=true dy=150`，`fire.log` 追加 `copy result=ok`，文本不变；按住 C 1s → `长按归还` + `补发手势…后半段`，松手出 `#`；轻点未映射的 B（648,624）→ 只有 `DOWN … 字母=b`、没有 `扣住`。长按浮层本次只验了日志，未截屏；x=162 落在 ⇧/Z 边界上（引擎判成 ⇧，与模块 Geometry 的 z 不同），已在 adb-device 手册记为边界陷阱 | 升级前后 modules.log：`找不到 nativeTouch…` / `模块未完整装配` → `手势闸门就绪`；heartbeat.log `hooked=true svc=true`；手势：modules.log + `uiautomator dump` 的 `android:id/input` 文本 + fire.log | A |
 
 ## 四、未达标与受限项
 

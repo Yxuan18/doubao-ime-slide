@@ -100,11 +100,11 @@ has_class() {
 sigs=$(awk -F'\t' '$1 == "SIG" { print $2 }' "$SCAN" | sort -u | tr '\n' ' ')
 kbd_types=$(awk -F'\t' '$1 == "KBD" { print $2 }' "$SCAN" | sort -u | tr '\n' ' ')
 
-# 模块认的签名：5 参（≤1.5.3）和 6 参（1.5.6 起）。判据与 HookSignature 一致。
+# 模块认的签名：5 参（≤1.5.3）、6 参（1.5.6 起）、7 参（1.5.11 起）。判据与 HookSignature 一致。
 sig_ok=0
 for s in $sigs; do
     case "$s" in
-        "(JIIIJ)V" | "(JIIIJJ)V") sig_ok=1 ;;
+        "(JIIIJ)V" | "(JIIIJJ)V" | "(JIIIJJI)V") sig_ok=1 ;;
     esac
 done
 
@@ -156,7 +156,7 @@ printf '\n'
 if [ "$sig_ok" = "1" ]; then
     printf '结论：nativeTouch 签名 %s 被模块支持。\n' "${sigs% }"
 else
-    printf '结论：nativeTouch 签名 %s 不在模块认识的范围（(JIIIJ)V / (JIIIJJ)V），需要改 HookSignature。\n' "${sigs:-（缺失）}"
+    printf '结论：nativeTouch 签名 %s 不在模块认识的范围（(JIIIJ)V / (JIIIJJ)V / (JIIIJJI)V），需要改 HookSignature。\n' "${sigs:-（缺失）}"
 fi
 printf '未证实：26 键棋盘号只能在真机模块日志的 DOWN 行读；本脚本不回答功能是否正常。\n'
 
